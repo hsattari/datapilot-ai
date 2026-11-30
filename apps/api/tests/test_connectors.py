@@ -2,6 +2,8 @@
 import httpx
 import pytest
 
+from app import models as m
+from app.config import get_settings
 from app.db import SessionLocal
 from app.services import connectors, netguard
 from app.services.ingestion import run_pending
@@ -241,3 +243,50 @@ def test_disconnecting_removes_the_address(client, serve):
     assert client.delete(f"/api/v1/data-sources/{sid}/connection", headers=h).status_code == 204
     assert client.get(f"/api/v1/data-sources/{sid}/connection", headers=h).json()["url"] is None
     assert client.post(f"/api/v1/data-sources/{sid}/sync", headers=h).status_code == 409
+
+
+# ---- credentials --------------------------------------------------------------------------------------------------------
+
+def test_credentials_are_sealed_write_only_and_sent_only_to_the_origin_host(client, monkeypatch):
+    seen = []
+    def handler(req):
+        seen.append((req.headers.get("host"), req.headers.get("authorization"), req.headers.get("x-api-key")))
+        if req.headers.get("host") == "files.example.com":
+            return httpx.Response(302, headers={"location": "https://other.example.com/a.csv"})
+        return httpx.Response(200, content=CSV, headers={"content-type": "text/csv"})
+    real = netguard.fetch
+    monkeypatch.setattr(netguard, "fetch", lambda url, **kw: real(url, **{**kw, "transport": mock(handler)}))
+    h, sid = setup_source(client, "cred@con.test", "Cred")
+    r = client.put(f"/api/v1/data-sources/{sid}/connection", headers=h, json={
+        "url": "https://files.example.com/a.csv", "credential": {"kind": "bearer", "token": "S3CRET-TOKEN-VALUE"}})
+    assert r.status_code == 200 and r.json()["credential"] == "Bearer token" and "S3CRET" not in r.text
+    assert "S3CRET" not in client.get(f"/api/v1/data-sources/{sid}/connection", headers=h).text
+    with SessionLocal() as db:
+        src = db.get(m.DataSource, sid)
+        assert "S3CRET" not in (src.credential_enc or "") and src.credential_enc
+    assert client.post(f"/api/v1/data-sources/{sid}/sync", headers=h).status_code == 202
+    assert seen[0] == ("files.example.com", "Bearer S3CRET-TOKEN-VALUE", None)
+    assert seen[1][0] == "other.example.com" and seen[1][1] is None          # not forwarded to the redirect target
+    audit = client.get("/api/v1/audit", headers=h)
+    assert "S3CRET" not in audit.text
+    # replacing keeps working; disconnecting wipes
+    client.put(f"/api/v1/data-sources/{sid}/connection", headers=h, json={
+        "url": "https://other.example.com/a.csv", "credential": {"kind": "header", "header": "X-Api-Key", "value": "k-1"}})
+    client.post(f"/api/v1/data-sources/{sid}/sync", headers=h)
+    assert seen[-1] == ("other.example.com", None, "k-1")
+    assert client.delete(f"/api/v1/data-sources/{sid}/connection", headers=h).status_code == 204
+    with SessionLocal() as db:
+        assert db.get(m.DataSource, sid).credential_enc is None
+
+
+def test_bad_credentials_input_and_unreadable_key(client, serve, monkeypatch):
+    h, sid = setup_source(client, "cred2@con.test", "Cred2")
+    url = "https://files.example.com/a.csv"
+    for bad in ({"kind": "bearer"}, {"kind": "basic", "username": "u"}, {"kind": "header", "header": "Host", "value": "x"},
+                {"kind": "header", "header": "X-A", "value": "a\r\nInjected: 1"}):
+        assert client.put(f"/api/v1/data-sources/{sid}/connection", headers=h, json={"url": url, "credential": bad}).status_code == 422
+    assert client.put(f"/api/v1/data-sources/{sid}/connection", headers=h, json={
+        "url": url, "credential": {"kind": "basic", "username": "me", "password": "pw"}}).json()["credential"] == "Basic (me)"
+    monkeypatch.setattr(get_settings(), "mfa_encryption_key", "a-different-key-that-is-long-enough-1234")
+    r = client.post(f"/api/v1/data-sources/{sid}/sync", headers=h)
+    assert r.status_code == 422 and "Enter them again" in r.text

@@ -84,6 +84,16 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
   );
 }
 
+function ConsentBanner() {
+  const [c, setC] = useState<any>(null);
+  useEffect(() => { api("/consent").then(setC).catch(() => {}); }, []);
+  if (!c || c.up_to_date) return null;
+  return (<div style={{ ...card, border: "1px solid #b45309" }} role="status" data-testid="consent-banner">
+    The terms and privacy notice were updated (version {c.current_version}).{" "}
+    <button onClick={async () => { try { setC(await api("/consent", { method: "POST" }).then(() => api("/consent"))); } catch { /* shown again next time */ } }}>I accept</button>
+  </div>);
+}
+
 function Home() {
   const [tiles, setTiles] = useState<any[]>([]);
   const [hot, setHot] = useState<any[]>([]);
@@ -322,6 +332,7 @@ function Summaries() {
 function WebConnections({ onChange }: { onChange: () => void }) {
   const [rows, setRows] = useState<any[]>([]);
   const [name, setName] = useState(""); const [url, setUrl] = useState(""); const [hours, setHours] = useState("24");
+  const [cred, setCred] = useState({ kind: "none", token: "", username: "", password: "", header: "", value: "" });
   const [msg, setMsg] = useState("");
   const load = useCallback(() => api("/health").then(r => setRows(r.sources.filter((x: any) => x.connected))).catch(() => {}), []);
   useEffect(() => { load(); }, [load]);
@@ -335,21 +346,28 @@ function WebConnections({ onChange }: { onChange: () => void }) {
   const connect = async () => {
     try {
       const src = await api("/data-sources", { method: "POST", body: JSON.stringify({ name }) });
-      try { await api(`/data-sources/${src.id}/connection`, { method: "PUT", body: JSON.stringify({ url, sync_every_hours: hours ? Number(hours) : null }) }); }
+      try { await api(`/data-sources/${src.id}/connection`, { method: "PUT", body: JSON.stringify({ url, sync_every_hours: hours ? Number(hours) : null, ...(cred.kind !== "none" ? { credential: cred } : {}) }) }); }
       catch (e) { await api(`/data-sources/${src.id}/connection`, { method: "DELETE" }).catch(() => {}); throw e; }
-      setName(""); setUrl(""); setMsg("Connected."); await fetchNow(src.id);
+      setName(""); setUrl(""); setCred({ kind: "none", token: "", username: "", password: "", header: "", value: "" }); setMsg("Connected."); await fetchNow(src.id);
     } catch (e) { say(e); }
   };
   const disconnect = async (id: string) => { try { await api(`/data-sources/${id}/connection`, { method: "DELETE" }); setMsg("Disconnected."); await load(); onChange(); } catch (e) { say(e); } };
   return (<div style={card} data-testid="web-connections">
     <h3 style={{ marginTop: 0 }}>Fetch from a web address</h3>
-    <small>Public https addresses only (a pre-signed link is fine). Addresses on private networks are refused. Do not put a password in the address.</small>
+    <small>Public https addresses only (a pre-signed link is fine). Addresses on private networks are refused. Do not put a password in the address: use the sign-in option below, which is stored encrypted, never shown again, and sent only to that address.</small>
     <p style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
       <input placeholder="Name" aria-label="Web source name" value={name} onChange={e => setName(e.target.value)} style={{ width: 160 }} />
       <input placeholder="https://example.com/sales.csv" aria-label="Web address" value={url} onChange={e => setUrl(e.target.value)} style={{ width: 340 }} />
       <select aria-label="How often to fetch" value={hours} onChange={e => setHours(e.target.value)}>
         <option value="">Only when I press Fetch now</option><option value="1">Every hour</option><option value="6">Every 6 hours</option>
         <option value="24">Every day</option><option value="168">Every week</option></select>
+      <select aria-label="Sign-in kind" value={cred.kind} onChange={e => setCred({ ...cred, kind: e.target.value })}>
+        <option value="none">No sign-in needed</option><option value="bearer">Bearer token</option><option value="basic">User name and password</option><option value="header">Custom header (API key)</option></select>
+      {cred.kind === "bearer" && <input type="password" autoComplete="off" placeholder="Token" aria-label="Token" value={cred.token} onChange={e => setCred({ ...cred, token: e.target.value })} />}
+      {cred.kind === "basic" && <><input placeholder="User name" aria-label="User name" autoComplete="off" value={cred.username} onChange={e => setCred({ ...cred, username: e.target.value })} style={{ width: 140 }} />
+        <input type="password" autoComplete="new-password" placeholder="Password" aria-label="Password" value={cred.password} onChange={e => setCred({ ...cred, password: e.target.value })} style={{ width: 140 }} /></>}
+      {cred.kind === "header" && <><input placeholder="Header name, e.g. X-Api-Key" aria-label="Header name" value={cred.header} onChange={e => setCred({ ...cred, header: e.target.value })} style={{ width: 180 }} />
+        <input type="password" autoComplete="off" placeholder="Value" aria-label="Header value" value={cred.value} onChange={e => setCred({ ...cred, value: e.target.value })} style={{ width: 160 }} /></>}
       <button onClick={connect} disabled={!name.trim() || !url.trim()}>Connect and fetch</button></p>
     {msg && <p role="status" data-testid="web-msg">{msg}</p>}
     {rows.length > 0 && <table><thead><tr><th>Source</th><th>State</th><th>Schedule</th><th /></tr></thead><tbody>{rows.map(r => (
@@ -1110,6 +1128,7 @@ export default function Page() {
       <nav style={{ marginBottom: 16 }}>
         {(["home", "dashboards", "sources", "metrics", "ask", "reports", "alerts", "activity", "settings"] as Tab[]).map(t => <button key={t} onClick={() => setTab(t)} disabled={tab === t} style={{ marginRight: 8 }}>{{ home: "Home", dashboards: "Dashboards", sources: "Data Sources", metrics: "Business Metrics", ask: "Ask Your Data", reports: "Reports", alerts: "Alerts", activity: "Activity", settings: "Settings" }[t]}</button>)}
       </nav>
+      <ConsentBanner key={`c${epoch}`} />
       <div key={epoch}>
       {tab === "home" ? <Home /> : tab === "dashboards" ? <Dashboards /> : tab === "sources" ? <Sources /> : tab === "metrics" ? <Metrics /> : tab === "reports" ? <Reports /> : tab === "alerts" ? <Alerts /> : tab === "activity" ? <Activity /> : tab === "settings" ? <><Settings /><AccountSecurity /><Users /></> : <Ask />}
       </div>

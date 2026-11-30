@@ -98,15 +98,20 @@ def check_host(host: str, port: int) -> str:
 
 
 def fetch(url: str, *, max_bytes: int, timeout: float = 20.0, allow_http: bool = False,
-          transport: httpx.BaseTransport | None = None) -> Fetched:
+          transport: httpx.BaseTransport | None = None, auth_headers: dict | None = None) -> Fetched:
+    """`auth_headers` are sent only to the first address's host over https: a redirect to another host never receives them."""
     deadline = time.monotonic() + timeout
     current = url
+    origin = None
     for _hop in range(MAX_REDIRECTS + 1):
         scheme, host, port = check_url(current, allow_http)
         ip = check_host(host, port)
         u = httpx.URL(current)
         target = u.copy_with(host=ip)
         headers = {"Host": host, "User-Agent": "DataPilotAI-connector/1", "Accept": "*/*"}
+        origin = origin or (host, port)
+        if auth_headers and scheme == "https" and (host, port) == origin:
+            headers.update(auth_headers)
         client = httpx.Client(transport=transport or httpx.HTTPTransport(), follow_redirects=False,
                               timeout=httpx.Timeout(timeout), trust_env=False)
         try:

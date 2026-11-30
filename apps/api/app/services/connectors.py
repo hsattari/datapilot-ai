@@ -2,7 +2,8 @@
 
 Only public https addresses (see netguard). The address may be a pre-signed link; it is shown to administrators and
 writers of the organisation only, and audit logs record the host and path, never the query string (which may hold a
-token). Credentials are deliberately not supported here: a per-organisation secret store is a separate decision.
+token). Optional credentials (bearer token, basic, or one custom header) are sealed at rest (services/secretbox), write-only
+through the API, and sent only to the original host over https, never to a redirect target.
 """
 import hashlib
 from datetime import datetime, timedelta, timezone
@@ -14,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from .. import models as m
 from ..config import get_settings
-from . import malware, netguard, quotas
+from . import malware, netguard, quotas, secretbox
 from .storage import get_storage, safe_filename
 from .validation import ALLOWED, UploadRejected, validate_upload
 
@@ -30,6 +31,34 @@ class SyncFailed(Exception):
 def redact(url: str) -> str:
     u = urlsplit(url)
     return f"{u.scheme}://{u.hostname}{u.path}"[:300]
+
+
+def seal_credential(kind: str, *, token: str = "", username: str = "", password: str = "", header: str = "", value: str = "") -> tuple[str, str]:
+    """Returns (sealed, hint). Raises ValueError for unusable input."""
+    import base64
+    import re
+    if kind == "bearer" and token:
+        h, hint = {"Authorization": f"Bearer {token}"}, "Bearer token"
+    elif kind == "basic" and username and password:
+        h, hint = {"Authorization": "Basic " + base64.b64encode(f"{username}:{password}".encode()).decode()}, f"Basic ({username})"
+    elif kind == "header" and header and value:
+        if not re.fullmatch(r"[A-Za-z0-9-]{1,60}", header) or header.lower() in {"host", "content-length", "connection", "transfer-encoding"}:
+            raise ValueError("That header name is not allowed.")
+        h, hint = {header: value}, f"Header {header}"
+    else:
+        raise ValueError("Fill in every field for the chosen kind of credential.")
+    if any(c in v for v in h.values() for c in "\r\n"):
+        raise ValueError("Credentials cannot contain line breaks.")
+    return secretbox.seal("connector", {"headers": h}), hint
+
+
+def _auth_headers(source: m.DataSource) -> dict | None:
+    if not source.credential_enc:
+        return None
+    got = secretbox.unseal("connector", source.credential_enc)
+    if got is None:
+        raise SyncFailed("The saved credentials can no longer be read (the encryption key changed). Enter them again.")
+    return got["headers"]
 
 
 def _now() -> datetime:
@@ -64,7 +93,7 @@ def sync(db: Session, source: m.DataSource, *, transport: httpx.BaseTransport | 
         try:
             got = netguard.fetch(source.url, max_bytes=cfg.max_upload_mb * 1024 * 1024,
                                  timeout=cfg.connector_timeout_seconds, allow_http=cfg.connector_allow_http,
-                                 transport=transport)
+                                 transport=transport, auth_headers=_auth_headers(source))
         except netguard.UrlRejected as e:
             raise SyncFailed(str(e)) from None
         name = _filename(source, got.final_url, got.content_type)
