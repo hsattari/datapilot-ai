@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from .. import models as m
 from ..deps import Principal
+from . import notifications
 from .common import run_plan
 from .query_engine import Plan
 
@@ -55,5 +56,9 @@ def run_due_alerts(db: Session, interval_minutes: int, now: datetime | None = No
         if action:
             db.add(m.AuditEvent(tenant_id=a.tenant_id, action=action,
                                 detail={"alert_id": a.id, "name": a.name, "value": a.last_value, "scheduled": True}))
+            try:
+                notifications.alert_changed(db, a, action)
+            except Exception:  # noqa: BLE001 - mail trouble never blocks alert evaluation
+                pass
         db.commit()
     return n

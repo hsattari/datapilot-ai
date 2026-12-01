@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from .. import models as m
 from ..deps import Principal
-from . import health, insights
+from . import health, insights, notifications
 
 NOTE = ("Metric movements compare the latest complete month with the one before it. Operational items cover the dates "
         "shown. This summary describes where numbers moved; it does not explain why.")
@@ -104,8 +104,13 @@ def run_weekly(db: Session, now: datetime | None = None) -> int:
         if exists:
             continue
         try:
-            if upsert(db, tid, "weekly", start, start + timedelta(days=6), now) is not None:
+            row = upsert(db, tid, "weekly", start, start + timedelta(days=6), now)
+            if row is not None:
                 made += 1
+                try:
+                    notifications.weekly_summary(db, row)
+                except Exception:  # noqa: BLE001
+                    pass
         except Exception:  # noqa: BLE001 - one organisation's failure must not stop the others
             db.rollback()
     db.commit()

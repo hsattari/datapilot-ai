@@ -272,3 +272,28 @@ def put_quality_rules(body: dict, p: Principal = Depends(require_admin), db: Ses
     audit(db, p, "quality_rules.updated", changed={k: [old[k], cfg[k]] for k in cfg if old[k] != cfg[k]})
     db.commit()
     return {"settings": cfg}
+
+
+# ---------------------------------------------------------------- e-mail notifications
+
+class NotificationsIn(BaseModel):
+    alerts: bool | None = None
+    weekly_summary: bool | None = None
+
+
+@router.get("/notifications")
+def get_notifications(p: Principal = Depends(require_admin), db: Session = Depends(get_db)):
+    from ..services import mailer, notifications
+    t = db.get(m.Tenant, p.tenant_id)
+    return {**notifications.prefs(t), "mail_configured": mailer.enabled(), "recipients": len(notifications.recipients(db, p.tenant_id))}
+
+
+@router.put("/notifications")
+def put_notifications(body: NotificationsIn, p: Principal = Depends(require_admin), db: Session = Depends(get_db)):
+    from ..services import notifications
+    t = db.get(m.Tenant, p.tenant_id)
+    new = {**notifications.prefs(t), **body.model_dump(exclude_none=True)}
+    t.notifications = new
+    audit(db, p, "notifications.updated", **new)
+    db.commit()
+    return get_notifications(p, db)

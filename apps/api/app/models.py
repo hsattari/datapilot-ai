@@ -30,6 +30,7 @@ class Tenant(Base):
     quality_settings: Mapped[dict | None] = mapped_column(JSON, nullable=True)   # thresholds, see services/quality.py
     plan: Mapped[str] = mapped_column(String(20), default="starter", server_default="starter")  # set by the service owner
     business_description: Mapped[str | None] = mapped_column(Text, nullable=True)   # what the organisation does (context for people and AI prompts)
+    notifications: Mapped[dict | None] = mapped_column(JSON, nullable=True)   # {alerts: bool, weekly_summary: bool}: e-mail to the administrators
     column_classification: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # {"fields": {...}, "metrics": {...}}, see services/classification.py
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
@@ -322,6 +323,19 @@ class Summary(Base):
     period_end: Mapped[str] = mapped_column(String(10))                    # ISO date, last day covered
     content: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class RecommendationAction(Base):
+    """What the team did about a recommendation (matched by its stable id, e.g. 'net_revenue:fall')."""
+    __tablename__ = "recommendation_actions"
+    __table_args__ = (UniqueConstraint("tenant_id", "rec_id"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_id)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    rec_id: Mapped[str] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(20))            # acted | dismissed | open
+    note: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
 class Dashboard(Base):

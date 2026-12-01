@@ -194,3 +194,51 @@ def overview(db: Session, p: Principal, metrics: list[str]) -> list[dict]:
                     "total": e["total"], "top_driver": top, "anomaly": e["anomaly"] if e["anomaly"] and e["anomaly"]["flagged"] else None,
                     "period": e["period"], "caveats": e["caveats"][:3]})
     return out
+
+
+FORECAST_MIN, FORECAST_WINDOW, FORECAST_MAX_AHEAD = 6, 12, 6
+
+
+def forecast(db: Session, p: Principal, metric: str, ahead: int = 3) -> dict:
+    """A deliberately simple, explainable projection: a straight line through the last (up to) 12 complete months,
+    with a range that widens with how far the months scatter around that line. No seasonality, no external factors:
+    the answer says so. Same governed query path as everything else (approval, scope, classification re-checked)."""
+    if not 1 <= ahead <= FORECAST_MAX_AHEAD:
+        raise NotEnoughData(f"Choose between 1 and {FORECAST_MAX_AHEAD} months ahead.")
+    series, res = _series(db, p, metric)
+    latest = date.fromisoformat(res["freshness"]["latest_order_date"]) if res["freshness"]["latest_order_date"] else None
+    months, excluded = complete_months(series, latest)
+    if len(months) < FORECAST_MIN:
+        raise NotEnoughData(f"A projection needs at least {FORECAST_MIN} complete months of data; there "
+                            f"{'is' if len(months) == 1 else 'are'} {len(months)}"
+                            + (f" ({excluded} is still in progress and is not used)." if excluded else "."))
+    months = months[-FORECAST_WINDOW:]
+    y = [series.get(mo, 0.0) for mo in months]
+    n = len(y)
+    xs = list(range(n))
+    mx, my = statistics.fmean(xs), statistics.fmean(y)
+    sxx = sum((x - mx) ** 2 for x in xs)
+    slope = sum((x - mx) * (v - my) for x, v in zip(xs, y)) / sxx
+    icpt = my - slope * mx
+    resid = [v - (icpt + slope * x) for x, v in zip(xs, y)]
+    se = (sum(r * r for r in resid) / (n - 2)) ** 0.5
+    last = months[-1]
+    pts = []
+    for k in range(1, ahead + 1):
+        x = n - 1 + k
+        # standard error of a new observation from a fitted line; 80% range (1.28 standard errors)
+        sd = se * (1 + 1 / n + (x - mx) ** 2 / sxx) ** 0.5
+        exp = icpt + slope * x
+        yy, mm = _ym(last)
+        mm += k
+        yy += (mm - 1) // 12
+        mm = (mm - 1) % 12 + 1
+        pts.append({"month": f"{yy:04d}-{mm:02d}", "expected": round(exp, 2), "low": round(exp - 1.28 * sd, 2), "high": round(exp + 1.28 * sd, 2)})
+    caveats = ["A straight-line extension of recent months. It does not know about seasons, promotions, price changes or stock.",
+               "The range covers about 80% of the scatter seen in past months; real results can fall outside it.",
+               *res.get("caveats", [])[:3]]
+    if n < 12:
+        caveats.append(f"Only {n} months of history were available; more history makes the line more reliable.")
+    return {"metric": res["metric"], "history": [{"month": mo, "value": round(v, 2)} for mo, v in zip(months, y)],
+            "trend_per_month": round(slope, 2), "forecast": pts, "method": "linear trend, 80% range", "caveats": caveats,
+            "freshness": res["freshness"], "sql": res.get("sql")}

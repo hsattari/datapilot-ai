@@ -43,7 +43,22 @@ def _top(e: dict) -> tuple[str, dict] | None:
     return best
 
 
-def for_metric(e: dict, data_problem: bool) -> list[dict]:
+MONEY_METRICS = {"net_revenue", "gross_profit"}
+
+
+def impact(e: dict, currency: str | None, unit: str | None) -> dict | None:
+    """Plain arithmetic on a money metric: the monthly gap and what it adds up to if it simply continued. Not a forecast."""
+    if not (unit == "currency" or e["metric"]["name"] in MONEY_METRICS):
+        return None
+    n = e["n_months"]
+    delta = e["total"]["change"]
+    per_month = delta / n
+    return {"currency": currency, "per_month": round(per_month, 2), "over_12_months_if_unchanged": round(per_month * 12, 2),
+            "basis": f"The change of {delta:+,.2f} between the two periods spread over {n} month{'s' if n > 1 else ''}, "
+                     "then multiplied by 12. This is arithmetic, not a prediction: sales move for many reasons."}
+
+
+def for_metric(e: dict, data_problem: bool, currency: str | None = None, unit: str | None = None) -> list[dict]:
     label, name, tot, per = e["metric"]["label"], e["metric"]["name"], e["total"], e["period"]
     cur, prev = ", ".join(per["current"]), ", ".join(per["previous"])
     baseline = {"period": prev, "value": tot["previous"], "current_period": cur, "current_value": tot["current"]}
@@ -78,7 +93,7 @@ def for_metric(e: dict, data_problem: bool) -> list[dict]:
                     "priority": 1 if fell else 3,
                     "title": f"{'Look into the fall' if fell else 'Understand the rise'} in {label}",
                     "evidence": ev, "next_steps": steps, "confidence": _confidence(e, share, data_problem),
-                    "caveats": [*e["caveats"][:4], NOT_CAUSE]})
+                    "impact": impact(e, currency, unit), "caveats": [*e["caveats"][:4], NOT_CAUSE]})
     stopped = [(d, r) for d, rows in e["drivers"].items() for r in rows if r["status"] == "stopped"]
     for d, r in stopped[:2]:
         out.append({**base, "id": f"{name}:stopped:{d}:{r['member']}", "kind": "stopped", "priority": 2,
@@ -101,12 +116,15 @@ def for_metric(e: dict, data_problem: bool) -> list[dict]:
     return out
 
 
-def build(db: Session, p: Principal) -> dict:
+def build(db: Session, p: Principal, include_dismissed: bool = False) -> dict:
     """Recommendations for the organisation, most urgent first. Empty (with the reason) when there is nothing to say."""
     issues = health.issues(db, p.tenant_id)
     serious = [i for i in issues if i["severity"] in ("high", "medium")]
-    names = [x.name for x in db.scalars(select(m.Metric).where(m.Metric.tenant_id == p.tenant_id, m.Metric.status == "approved")
-                                        .order_by(m.Metric.name))]
+    metrics = db.scalars(select(m.Metric).where(m.Metric.tenant_id == p.tenant_id, m.Metric.status == "approved")
+                         .order_by(m.Metric.name)).all()
+    names = [x.name for x in metrics]
+    units = {x.name: x.unit for x in metrics}
+    currency = db.get(m.Tenant, p.tenant_id).currency
     recs: list[dict] = []
     if serious:
         recs.append({"id": "data:health", "kind": "data_problem", "priority": 0, "metric": None, "baseline": None,
@@ -123,7 +141,16 @@ def build(db: Session, p: Principal) -> dict:
         except Exception as exc:  # noqa: BLE001 - one metric without enough data must not hide the others
             skipped.append({"metric": n, "reason": str(exc)})
             continue
-        recs += for_metric(e, bool(serious))
+        recs += for_metric(e, bool(serious), currency, units.get(n))
     recs.sort(key=lambda r: (r["priority"], r["id"]))
-    return {"recommendations": recs[:MAX_RECOMMENDATIONS], "skipped": skipped,
+    acts = {a.rec_id: a for a in db.scalars(select(m.RecommendationAction).where(m.RecommendationAction.tenant_id == p.tenant_id))}
+    for r in recs:
+        a = acts.get(r["id"])
+        r["action"] = {"status": a.status, "note": a.note, "at": a.updated_at.isoformat()} if a else {"status": "open", "note": None, "at": None}
+    # A recommendation marked 'acted' that still applies is shown as such: the team can see whether the action worked.
+    shown = [r for r in recs if include_dismissed or r["action"]["status"] != "dismissed"]
+    return {"recommendations": shown[:MAX_RECOMMENDATIONS], "skipped": skipped,
+            "tracking": {"acted": sum(1 for r in recs if r["action"]["status"] == "acted"),
+                         "dismissed": sum(1 for r in recs if r["action"]["status"] == "dismissed"),
+                         "open": sum(1 for r in recs if r["action"]["status"] == "open")},
             "note": "Recommendations are checks to make, built from approved metrics. They are not predictions and do not say why."}

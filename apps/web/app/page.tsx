@@ -276,24 +276,73 @@ function SourceHealth({ canDelete = false, onDeleted = () => {} }: { canDelete?:
 }
 
 /** Management summary: generated weekly by the worker and on request. */
+function Forecast() {
+  const [metrics, setMetrics] = useState<any[]>([]);
+  const [metric, setMetric] = useState("");
+  const [months, setMonths] = useState("3");
+  const [out, setOut] = useState<any>(null);
+  const [err, setErr] = useState("");
+  useEffect(() => { api("/metrics").then(r => { const ok = r.filter((x: any) => x.status === "approved"); setMetrics(ok); if (ok[0]) setMetric(ok[0].name); }).catch(() => {}); }, []);
+  const run = async () => { setErr(""); setOut(null); try { setOut(await api(`/forecast?metric=${encodeURIComponent(metric)}&months=${months}`)); } catch (e: any) { setErr(e.message); } };
+  return (<div style={card} data-testid="forecast">
+    <h3 style={{ marginTop: 0 }}>Where the next months are heading</h3>
+    <small>A simple straight-line projection of recent months, with a range. Not a promise.</small>
+    <p><select aria-label="Forecast metric" value={metric} onChange={e => setMetric(e.target.value)}>{metrics.map(x => <option key={x.name} value={x.name}>{x.label}</option>)}</select>{" "}
+      <select aria-label="Months ahead" value={months} onChange={e => setMonths(e.target.value)}>{[1, 2, 3, 4, 5, 6].map(n => <option key={n} value={n}>{n} month{n > 1 ? "s" : ""}</option>)}</select>{" "}
+      <button onClick={run} disabled={!metric}>Project</button></p>
+    {err && <p role="alert">{err}</p>}
+    {out && <><table><thead><tr><th>Month</th><th>Expected</th><th>Likely range</th></tr></thead><tbody>
+      {out.forecast.map((f: any) => <tr key={f.month}><td>{f.month}</td><td>{f.expected.toLocaleString()}</td><td>{f.low.toLocaleString()} to {f.high.toLocaleString()}</td></tr>)}</tbody></table>
+      <ul>{out.caveats.map((c: string) => <li key={c}><small>{c}</small></li>)}</ul></>}
+  </div>);
+}
+
+function Notifications() {
+  const [n, setN] = useState<any>(null);
+  const [msg, setMsg] = useState("");
+  useEffect(() => { api("/notifications").then(setN).catch(() => {}); }, []);
+  if (!n) return null;
+  const set = async (k: string, v: boolean) => { try { setN(await api("/notifications", { method: "PUT", body: JSON.stringify({ [k]: v }) })); setMsg(""); } catch (e: any) { setMsg(e.message); } };
+  return (<div style={card} data-testid="notifications">
+    <h3 style={{ marginTop: 0 }}>E-mail notifications</h3>
+    <small>Sent to the {n.recipients} administrator{n.recipients === 1 ? "" : "s"} of this workspace.{!n.mail_configured && " No mail server is set up yet, so nothing is sent (see the set-up guide)."}</small>
+    <p><label><input type="checkbox" checked={n.alerts} onChange={e => set("alerts", e.target.checked)} style={{ display: "inline", width: "auto" }} /> When an alert triggers or recovers</label></p>
+    <p><label><input type="checkbox" checked={n.weekly_summary} onChange={e => set("weekly_summary", e.target.checked)} style={{ display: "inline", width: "auto" }} /> The weekly summary</label></p>
+    {msg && <p role="alert">{msg}</p>}
+  </div>);
+}
+
 function Recommendations() {
   const [data, setData] = useState<any>(null);
   const [err, setErr] = useState("");
-  useEffect(() => { api("/recommendations").then(setData).catch(e => setErr(e.message)); }, []);
+  const [showAll, setShowAll] = useState(false);
+  const [canAct, setCanAct] = useState(false);
+  const load = useCallback(() => api(`/recommendations${showAll ? "?include_dismissed=true" : ""}`).then(setData).catch(e => setErr(e.message)), [showAll]);
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => { api("/auth/me").then(r => setCanAct(r.role === "admin" || r.role === "analyst")).catch(() => {}); }, []);
+  const mark = async (id: string, status: string) => { try { await api(`/recommendations/${encodeURIComponent(id).replace(/%3A/g, ":")}/status`, { method: "PUT", body: JSON.stringify({ status }) }); await load(); } catch (e: any) { setErr(e.message); } };
   if (err) return <div style={card} role="alert">{err}</div>;
   if (!data) return null;
   const colour: Record<string, string> = { high: "#166534", medium: "#8a5a00", low: "#991b1b" };
   return (<div style={card} data-testid="recommendations">
     <h3 style={{ marginTop: 0 }}>Recommendations</h3>
     <small>{data.note}</small>
+    {data.tracking && (data.tracking.acted > 0 || data.tracking.dismissed > 0) && <p><small>Acted on: {data.tracking.acted} · Dismissed: {data.tracking.dismissed} · Open: {data.tracking.open}{" "}
+      <a href="#" onClick={e => { e.preventDefault(); setShowAll(!showAll); }}>{showAll ? "hide dismissed" : "show dismissed"}</a></small></p>}
     {data.recommendations.length === 0 && <p>Nothing to recommend yet. This needs approved metrics and at least two complete months of data.</p>}
     {data.recommendations.map((r: any) => (<div key={r.id} style={{ borderTop: "1px solid #e5e7eb", marginTop: 12, paddingTop: 8 }} data-rec={r.id}>
       <b>{r.title}</b> <small style={{ color: colour[r.confidence.level] }}>confidence: {r.confidence.level}</small>
+      {r.action?.status !== "open" && <small> · <b>{r.action.status === "acted" ? "Acted on" : "Dismissed"}</b>{r.action.note ? `: ${r.action.note}` : ""}</small>}
       <ul style={{ margin: "6px 0" }}>{r.evidence.map((e: string) => <li key={e}>{e}</li>)}</ul>
+      {r.impact && <p style={{ margin: "4px 0" }}><small><b>In money:</b> {r.impact.per_month.toLocaleString(undefined, { maximumFractionDigits: 0 })} {r.impact.currency} a month; {r.impact.over_12_months_if_unchanged.toLocaleString(undefined, { maximumFractionDigits: 0 })} over 12 months if it simply continued. <i>{r.impact.basis}</i></small></p>}
       <div><small><b>What to check:</b></small><ul style={{ margin: "2px 0" }}>{r.next_steps.map((e: string) => <li key={e}>{e}</li>)}</ul></div>
       <details><summary>Why this confidence, and caveats</summary>
         <ul>{r.confidence.reasons.map((e: string) => <li key={e}>{e}</li>)}</ul>
         <ul>{r.caveats.map((e: string) => <li key={e}>{e}</li>)}</ul></details>
+      {canAct && r.kind !== "data_problem" && <p style={{ margin: "6px 0 0" }}>
+        {r.action?.status !== "acted" && <button onClick={() => mark(r.id, "acted")}>I acted on this</button>}{" "}
+        {r.action?.status !== "dismissed" && <button onClick={() => mark(r.id, "dismissed")} style={{ background: "#6b7280" }}>Dismiss</button>}{" "}
+        {r.action?.status !== "open" && <button onClick={() => mark(r.id, "open")} style={{ background: "#6b7280" }}>Reopen</button>}</p>}
     </div>))}
   </div>);
 }
@@ -760,6 +809,7 @@ function Reports() {
   const del = async (id: string) => { try { await api(`/reports/${id}`, { method: "DELETE" }); setResult(null); await refresh(); } catch (e: any) { setMsg(e.message); } };
   return (<>
     <Recommendations />
+    <Forecast />
     <Summaries />
     <div style={card}>
       <p style={{ marginTop: 0 }}>Reports are saved questions. Each run uses the current approved metric definitions and data.</p>
@@ -1130,7 +1180,7 @@ export default function Page() {
       </nav>
       <ConsentBanner key={`c${epoch}`} />
       <div key={epoch}>
-      {tab === "home" ? <Home /> : tab === "dashboards" ? <Dashboards /> : tab === "sources" ? <Sources /> : tab === "metrics" ? <Metrics /> : tab === "reports" ? <Reports /> : tab === "alerts" ? <Alerts /> : tab === "activity" ? <Activity /> : tab === "settings" ? <><Settings /><AccountSecurity /><Users /></> : <Ask />}
+      {tab === "home" ? <Home /> : tab === "dashboards" ? <Dashboards /> : tab === "sources" ? <Sources /> : tab === "metrics" ? <Metrics /> : tab === "reports" ? <Reports /> : tab === "alerts" ? <Alerts /> : tab === "activity" ? <Activity /> : tab === "settings" ? <><Settings /><Notifications /><AccountSecurity /><Users /></> : <Ask />}
       </div>
     </main>
   );
