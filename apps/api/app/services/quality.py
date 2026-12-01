@@ -191,3 +191,109 @@ def relationship_result(stats: dict) -> dict:
            f"{stats['orphan_keys']} of {stats['sales_keys']} {stats['fact_column']} values in sales have no match; "
            f"{stats['rows_unassigned']} sales rows are shown as 'Unassigned'")
     return _r("join_coverage", stats["status"], msg, **{k: v for k, v in stats.items() if k not in ("status", "label")})
+
+
+# ---------------------------------------------------------------- customer-written rules
+# A customer picks a column, one of a fixed set of checks and a value. The SQL is built here from validated parts only:
+# nothing the customer types is ever placed in SQL as text except values matching a strict whitelist.
+import re  # noqa: E402
+
+from .semantic import FACT_COLUMNS  # noqa: E402
+
+MAX_CUSTOM_RULES = 20
+NUMERIC = {"net_sales", "cost_of_goods_sold"}
+TEXT = {"product", "region", "customer", "order_id"}
+CHECKS = {"not_blank": None, "min": NUMERIC, "max": NUMERIC, "one_of": TEXT, "unique": FACT_COLUMNS,
+          "not_in_future": {"order_date"}, "not_before": {"order_date"}}
+_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,39}$")
+_TOKEN = re.compile(r"^[A-Za-z0-9 _.\-]{1,50}$")
+
+
+def validate_custom(rules: list) -> list[dict]:
+    if not isinstance(rules, list) or len(rules) > MAX_CUSTOM_RULES:
+        raise RulesInvalid(f"Send a list of at most {MAX_CUSTOM_RULES} rules.")
+    out, names = [], set()
+    for r in rules:
+        if not isinstance(r, dict) or set(r) - {"name", "column", "check", "value", "severity"}:
+            raise RulesInvalid("Each rule has: name, column, check, value (when needed), severity.")
+        name, col, chk, sev = str(r.get("name", "")).strip(), r.get("column"), r.get("check"), r.get("severity", "warn")
+        if not _NAME.match(name) or name.lower() in names:
+            raise RulesInvalid("Rule names are unique, 1-40 letters, digits, spaces, dashes or underscores.")
+        names.add(name.lower())
+        if col not in FACT_COLUMNS or chk not in CHECKS:
+            raise RulesInvalid(f"Rule '{name}': unknown column or check.")
+        allowed = CHECKS[chk]
+        if allowed is not None and col not in allowed:
+            raise RulesInvalid(f"Rule '{name}': '{chk}' does not apply to {col}.")
+        if sev not in ("warn", "fail"):
+            raise RulesInvalid(f"Rule '{name}': severity is warn or fail.")
+        val = r.get("value")
+        if chk in ("min", "max"):
+            try:
+                val = float(val)
+            except (TypeError, ValueError):
+                raise RulesInvalid(f"Rule '{name}': a number is needed.") from None
+            if val != val or abs(val) > 1e15:
+                raise RulesInvalid(f"Rule '{name}': that number is not usable.")
+        elif chk == "one_of":
+            vals = val if isinstance(val, list) else []
+            if not 1 <= len(vals) <= 50 or not all(isinstance(v, str) and _TOKEN.match(v) for v in vals):
+                raise RulesInvalid(f"Rule '{name}': give 1-50 allowed values (letters, digits, spaces, . _ -).")
+            val = vals
+        elif chk == "not_before":
+            try:
+                val = date.fromisoformat(str(val)).isoformat()
+            except ValueError:
+                raise RulesInvalid(f"Rule '{name}': a date like 2020-01-01 is needed.") from None
+        else:
+            val = None
+        out.append({"name": name, "column": col, "check": chk, "value": val, "severity": sev})
+    return out
+
+
+def _violations_sql(r: dict, today: date) -> str:
+    c, v, chk = r["column"], r["value"], r["check"]
+    q = lambda x: "'" + x.replace("'", "''") + "'"  # noqa: E731 - values are whitelisted in validate_custom; quoting is belt and braces
+    if chk == "not_blank":
+        return f"SELECT count(*) FROM fact_sales WHERE {c} IS NULL OR trim(CAST({c} AS VARCHAR)) = ''"
+    if chk == "min":
+        return f"SELECT count(*) FROM fact_sales WHERE {c} < {float(v)!r}"
+    if chk == "max":
+        return f"SELECT count(*) FROM fact_sales WHERE {c} > {float(v)!r}"
+    if chk == "one_of":
+        return f"SELECT count(*) FROM fact_sales WHERE {c} IS NOT NULL AND CAST({c} AS VARCHAR) NOT IN ({', '.join(q(x) for x in v)})"
+    if chk == "unique":
+        return f"SELECT count(*) - count(DISTINCT {c}) FROM fact_sales WHERE {c} IS NOT NULL"
+    if chk == "not_in_future":
+        return f"SELECT count(*) FROM fact_sales WHERE order_date > DATE '{today.isoformat()}'"
+    return f"SELECT count(*) FROM fact_sales WHERE order_date < DATE '{date.fromisoformat(v).isoformat()}'"   # not_before
+
+
+def describe(r: dict) -> str:
+    c, v, chk = r["column"], r["value"], r["check"]
+    if chk == "not_blank":
+        return f"{c} is never blank"
+    if chk in ("min", "max"):
+        return f"{c} is at {'least' if chk == 'min' else 'most'} {float(v):g}"
+    if chk == "one_of":
+        return f"{c} is one of {', '.join(v)}"
+    if chk == "unique":
+        return f"{c} is unique"
+    if chk == "not_in_future":
+        return "order_date is not in the future"
+    return f"order_date is not before {v}"
+
+
+def custom_checks(rules: list | None, scalar, today: date | None = None) -> list[dict]:
+    today = today or date.today()
+    out = []
+    for r in rules or []:
+        try:
+            r = validate_custom([r])[0]   # a stored rule that no longer validates is skipped, never run
+            n = int(scalar(_violations_sql(r, today)) or 0)
+        except Exception as e:  # noqa: BLE001 - a broken rule is reported, it never stops the model build
+            out.append(_r(f"custom:{r.get('name', '?') if isinstance(r, dict) else '?'}", "warn", f"This rule could not be checked: {type(e).__name__}"))
+            continue
+        out.append(_r(f"custom:{r['name']}", "pass" if not n else r["severity"],
+                      f"Your rule holds: {describe(r)}" if not n else f"{n} rows break your rule: {describe(r)}", count=n))
+    return out

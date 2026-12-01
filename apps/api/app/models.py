@@ -27,6 +27,7 @@ class Tenant(Base):
     auto_model: Mapped[bool] = mapped_column(Boolean, default=True, server_default=sa.true())
     # Organisation policy: everyone with a password sign-in must use two-step verification (SSO accounts rely on the IdP).
     require_mfa: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa.false())
+    custom_quality_rules: Mapped[list | None] = mapped_column(JSON, nullable=True)   # structured rules written by the customer
     quality_settings: Mapped[dict | None] = mapped_column(JSON, nullable=True)   # thresholds, see services/quality.py
     plan: Mapped[str] = mapped_column(String(20), default="starter", server_default="starter")  # set by the service owner
     business_description: Mapped[str | None] = mapped_column(Text, nullable=True)   # what the organisation does (context for people and AI prompts)
@@ -100,6 +101,7 @@ class DataSource(Base):
     # URL connector: a public https address fetched on demand or every `sync_every_hours`.
     url: Mapped[str | None] = mapped_column(String(2000), nullable=True)
     sync_every_hours: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pagination: Mapped[dict | None] = mapped_column(JSON, nullable=True)       # {type: next_url|page|cursor, records_field, ...}
     credential_enc: Mapped[str | None] = mapped_column(Text, nullable=True)       # sealed {type, ...}; never returned by the API
     credential_hint: Mapped[str | None] = mapped_column(String(80), nullable=True)  # e.g. 'Bearer token', 'Header X-Api-Key': safe to show
     last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -28,6 +28,7 @@ class CredentialIn(BaseModel):
 class ConnectionIn(BaseModel):
     url: str = Field(min_length=8, max_length=2000)
     credential: CredentialIn | None = None   # write-only; omit to keep what is saved
+    pagination: dict | None = None           # a paged JSON API: {type: next_url|page|cursor, records_field, ...}; omit for a plain file
     sync_every_hours: int | None = Field(default=None, ge=1, le=24 * 31)   # empty = only when you press Fetch now
 
 
@@ -47,25 +48,30 @@ def set_connection(source_id: str, body: ConnectionIn, p: Principal = Depends(re
             s.credential_enc, s.credential_hint = connectors.seal_credential(**body.credential.model_dump())
         except ValueError as e:
             raise HTTPException(422, str(e)) from None
+    try:
+        s.pagination = connectors.validate_pagination(body.pagination)
+    except (ValueError, TypeError) as e:
+        raise HTTPException(422, str(e)) from None
     s.url, s.sync_every_hours, s.kind = body.url.strip(), body.sync_every_hours, "url"
     s.last_sync_error = None
     audit(db, p, "source.connected", source_id=s.id, address=connectors.redact(s.url), sync_every_hours=s.sync_every_hours,
           credential=s.credential_hint)   # the kind only, never the value
     db.commit()
-    return {"id": s.id, "url": s.url, "sync_every_hours": s.sync_every_hours, "credential": s.credential_hint}
+    return {"id": s.id, "url": s.url, "sync_every_hours": s.sync_every_hours, "credential": s.credential_hint,
+            "pagination": s.pagination}
 
 
 @router.get("/data-sources/{source_id}/connection")
 def get_connection(source_id: str, p: Principal = Depends(require_writer), db: Session = Depends(get_db)):
     s = owned(db, m.DataSource, source_id, p.tenant_id)
-    return {"id": s.id, "url": s.url, "sync_every_hours": s.sync_every_hours, "credential": s.credential_hint,
+    return {"id": s.id, "url": s.url, "sync_every_hours": s.sync_every_hours, "credential": s.credential_hint, "pagination": s.pagination,
             "last_sync_at": s.last_sync_at.isoformat() if s.last_sync_at else None, "last_sync_error": s.last_sync_error}
 
 
 @router.delete("/data-sources/{source_id}/connection", status_code=204)
 def remove_connection(source_id: str, p: Principal = Depends(require_writer), db: Session = Depends(get_db)):
     s = owned(db, m.DataSource, source_id, p.tenant_id)
-    s.url = s.sync_every_hours = s.last_sync_at = s.last_sync_error = s.credential_enc = s.credential_hint = None   # credentials go with the connection
+    s.url = s.sync_every_hours = s.last_sync_at = s.last_sync_error = s.credential_enc = s.credential_hint = s.pagination = None   # credentials go with the connection
     s.kind = "file"
     audit(db, p, "source.disconnected", source_id=s.id)
     db.commit()

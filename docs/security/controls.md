@@ -60,3 +60,5 @@ The server fetches addresses that customers enter, so `services/netguard.py` app
 - **Connector credentials**: sealed with a key derived from `MFA_ENCRYPTION_KEY` under a separate purpose label; the API returns only a hint such as `Bearer token`; disconnecting deletes them; changing the key makes them unreadable and the fetch asks for re-entry. Header names are allow-listed and line breaks refused. Credentials are never sent to a redirect target.
 - **E-mail notifications**: recipients are only workspace administrators (no free-typed addresses), off by default, audit holds counts not addresses or text.
 - **Recommendation tracking**: only ids the engine currently produces can be marked, writers only, audited.
+- **Customer-written quality rules**: only a fixed set of checks over known columns; values are validated against a strict whitelist and numbers/dates parsed, so customer input is never concatenated into SQL as free text.
+- **Paged API sources**: every page passes the same address checks and the remaining size budget; a next-page link to another server is refused (credentials never leave the first server); loops stop; at most 50 pages.

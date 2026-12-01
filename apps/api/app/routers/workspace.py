@@ -274,6 +274,38 @@ def put_quality_rules(body: dict, p: Principal = Depends(require_admin), db: Ses
     return {"settings": cfg}
 
 
+@router.get("/quality-rules/custom")
+def get_custom_rules(p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
+    return {"rules": db.get(m.Tenant, p.tenant_id).custom_quality_rules or [], "checks": sorted(quality.CHECKS),
+            "columns": sorted(quality.FACT_COLUMNS), "max": quality.MAX_CUSTOM_RULES}
+
+
+@router.put("/quality-rules/custom")
+def put_custom_rules(body: dict, p: Principal = Depends(require_admin), db: Session = Depends(get_db)):
+    try:
+        rules = quality.validate_custom(body.get("rules"))
+    except quality.RulesInvalid as e:
+        raise HTTPException(422, str(e)) from None
+    t = db.get(m.Tenant, p.tenant_id)
+    t.custom_quality_rules = rules
+    audit(db, p, "quality_rules.custom_updated", rules=len(rules))
+    db.commit()
+    return {"rules": rules}
+
+
+@router.post("/quality-rules/custom/test")
+def test_custom_rules(body: dict, p: Principal = Depends(require_writer), db: Session = Depends(get_db)):
+    """Run rules against the current modelled sales without saving anything."""
+    from ..services.backends import get_backend
+    try:
+        rules = quality.validate_custom(body.get("rules"))
+    except quality.RulesInvalid as e:
+        raise HTTPException(422, str(e)) from None
+    if not db.scalar(select(m.Dataset.id).where(m.Dataset.tenant_id == p.tenant_id, m.Dataset.model_status == "approved").limit(1)):
+        raise HTTPException(409, "Approve a sales model first: there is nothing to test the rules on yet.")
+    return {"results": quality.custom_checks(rules, lambda sql: get_backend().scalar(p.tenant_id, sql))}
+
+
 # ---------------------------------------------------------------- e-mail notifications
 
 class NotificationsIn(BaseModel):

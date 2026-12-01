@@ -6,8 +6,9 @@ token). Optional credentials (bearer token, basic, or one custom header) are sea
 through the API, and sent only to the original host over https, never to a redirect target.
 """
 import hashlib
+import json
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 from sqlalchemy import select
@@ -61,11 +62,111 @@ def _auth_headers(source: m.DataSource) -> dict | None:
     return got["headers"]
 
 
+MAX_PAGES = 50
+
+
+def validate_pagination(raw: dict | None) -> dict | None:
+    """A paginated JSON API: where the records are and how to get the next page. Nothing is evaluated, only named."""
+    import re
+    if raw is None:
+        return None
+    ident = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,59}$")
+    kind = raw.get("type")
+    if kind not in ("next_url", "page", "cursor") or set(raw) - {"type", "records_field", "next_field", "param", "start", "cursor_field", "max_pages"}:
+        raise ValueError("Pagination type is next_url, page or cursor.")
+    rf = raw.get("records_field", "")
+    if rf and not ident.match(rf):
+        raise ValueError("records_field must be a plain field name (use dots for nested, e.g. data.items).")
+    out = {"type": kind, "records_field": rf, "max_pages": int(raw.get("max_pages", 20))}
+    if not 1 <= out["max_pages"] <= MAX_PAGES:
+        raise ValueError(f"max_pages must be between 1 and {MAX_PAGES}.")
+    if kind == "next_url":
+        out["next_field"] = raw.get("next_field", "next")
+        if not ident.match(out["next_field"]):
+            raise ValueError("next_field must be a plain field name.")
+    else:
+        out["param"] = raw.get("param", "page" if kind == "page" else "cursor")
+        if not ident.match(out["param"]):
+            raise ValueError("param must be a plain name.")
+        if kind == "page":
+            out["start"] = int(raw.get("start", 1))
+            if not 0 <= out["start"] <= 1:
+                raise ValueError("start is 0 or 1.")
+        else:
+            out["cursor_field"] = raw.get("cursor_field", "next_cursor")
+            if not ident.match(out["cursor_field"]):
+                raise ValueError("cursor_field must be a plain field name.")
+    return out
+
+
+def _dig(obj, path: str):
+    for part in [x for x in path.split(".") if x]:
+        if not isinstance(obj, dict) or part not in obj:
+            return None
+        obj = obj[part]
+    return obj
+
+
+def _with_param(url: str, name: str, value) -> str:
+    u = urlsplit(url)
+    q = [(k, v) for k, v in parse_qsl(u.query, keep_blank_values=True) if k != name] + [(name, str(value))]
+    return urlunsplit((u.scheme, u.netloc, u.path, urlencode(q), ""))
+
+
+def fetch_paged(source: m.DataSource, cfg, transport, headers) -> netguard.Fetched:
+    """Walk the pages (each page goes through the same address checks and size cap) and return the records as JSON lines."""
+    pg = source.pagination
+    url, records, total, pages = source.url, [], 0, 0
+    page_no, seen = pg.get("start", 1), set()
+    if pg["type"] == "page":
+        url = _with_param(url, pg["param"], page_no)
+    while pages < pg["max_pages"]:
+        if url in seen:
+            break                                    # a server that loops back to a page it already sent
+        seen.add(url)
+        got = netguard.fetch(url, max_bytes=cfg.max_upload_mb * 1024 * 1024 - total, timeout=cfg.connector_timeout_seconds,
+                             allow_http=cfg.connector_allow_http, transport=transport, auth_headers=headers)
+        total += len(got.data)
+        pages += 1
+        try:
+            doc = json.loads(got.data)
+        except ValueError:
+            raise SyncFailed(f"Page {pages} is not valid JSON.") from None
+        recs = doc if isinstance(doc, list) and not pg["records_field"] else _dig(doc, pg["records_field"]) if pg["records_field"] else None
+        if not isinstance(recs, list):
+            raise SyncFailed(f"Page {pages}: could not find a list of records" + (f" in '{pg['records_field']}'." if pg["records_field"] else "; set records_field."))
+        if not recs:
+            break
+        records += [r for r in recs if isinstance(r, dict)]
+        if pg["type"] == "next_url":
+            nxt = _dig(doc, pg["next_field"]) if isinstance(doc, dict) else None
+            if not nxt or not isinstance(nxt, str):
+                break
+            from urllib.parse import urljoin
+            url = urljoin(url, nxt)
+            if urlsplit(url).netloc.lower() != urlsplit(source.url).netloc.lower():
+                raise SyncFailed("The API pointed to a page on a different server; that is not followed (credentials stay with one server).")
+        elif pg["type"] == "page":
+            page_no += 1
+            url = _with_param(source.url, pg["param"], page_no)
+        else:
+            cur = _dig(doc, pg["cursor_field"]) if isinstance(doc, dict) else None
+            if cur in (None, ""):
+                break
+            url = _with_param(source.url, pg["param"], cur)
+    if not records:
+        raise SyncFailed("The API returned no records.")
+    body = "\n".join(json.dumps(r, separators=(",", ":"), default=str) for r in records).encode()
+    return netguard.Fetched(body, source.url, "application/x-ndjson")
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
 def _filename(source: m.DataSource, final_url: str, ctype: str) -> str:
+    if source.pagination:
+        return safe_filename(f"{source.name}.jsonl")
     from pathlib import PurePosixPath
     base = PurePosixPath(urlsplit(final_url).path).name
     if base and PurePosixPath(base).suffix.lower() in ALLOWED:
@@ -91,9 +192,12 @@ def sync(db: Session, source: m.DataSource, *, transport: httpx.BaseTransport | 
         quotas.enforce(db, source.tenant_id, "uploads")
         quotas.enforce(db, source.tenant_id, "rows")
         try:
-            got = netguard.fetch(source.url, max_bytes=cfg.max_upload_mb * 1024 * 1024,
-                                 timeout=cfg.connector_timeout_seconds, allow_http=cfg.connector_allow_http,
-                                 transport=transport, auth_headers=_auth_headers(source))
+            if source.pagination:
+                got = fetch_paged(source, cfg, transport, _auth_headers(source))
+            else:
+                got = netguard.fetch(source.url, max_bytes=cfg.max_upload_mb * 1024 * 1024,
+                                     timeout=cfg.connector_timeout_seconds, allow_http=cfg.connector_allow_http,
+                                     transport=transport, auth_headers=_auth_headers(source))
         except netguard.UrlRejected as e:
             raise SyncFailed(str(e)) from None
         name = _filename(source, got.final_url, got.content_type)

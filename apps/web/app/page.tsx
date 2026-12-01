@@ -381,6 +381,7 @@ function Summaries() {
 function WebConnections({ onChange }: { onChange: () => void }) {
   const [rows, setRows] = useState<any[]>([]);
   const [name, setName] = useState(""); const [url, setUrl] = useState(""); const [hours, setHours] = useState("24");
+  const [pg, setPg] = useState({ type: "none", records_field: "", next_field: "next", param: "", cursor_field: "next_cursor" });
   const [cred, setCred] = useState({ kind: "none", token: "", username: "", password: "", header: "", value: "" });
   const [msg, setMsg] = useState("");
   const load = useCallback(() => api("/health").then(r => setRows(r.sources.filter((x: any) => x.connected))).catch(() => {}), []);
@@ -395,7 +396,7 @@ function WebConnections({ onChange }: { onChange: () => void }) {
   const connect = async () => {
     try {
       const src = await api("/data-sources", { method: "POST", body: JSON.stringify({ name }) });
-      try { await api(`/data-sources/${src.id}/connection`, { method: "PUT", body: JSON.stringify({ url, sync_every_hours: hours ? Number(hours) : null, ...(cred.kind !== "none" ? { credential: cred } : {}) }) }); }
+      try { await api(`/data-sources/${src.id}/connection`, { method: "PUT", body: JSON.stringify({ url, sync_every_hours: hours ? Number(hours) : null, ...(cred.kind !== "none" ? { credential: cred } : {}), ...(pg.type !== "none" ? { pagination: { type: pg.type, records_field: pg.records_field, ...(pg.type === "next_url" ? { next_field: pg.next_field } : {}), ...(pg.type !== "next_url" && pg.param ? { param: pg.param } : {}), ...(pg.type === "cursor" ? { cursor_field: pg.cursor_field } : {}) } } : {}) }) }); }
       catch (e) { await api(`/data-sources/${src.id}/connection`, { method: "DELETE" }).catch(() => {}); throw e; }
       setName(""); setUrl(""); setCred({ kind: "none", token: "", username: "", password: "", header: "", value: "" }); setMsg("Connected."); await fetchNow(src.id);
     } catch (e) { say(e); }
@@ -417,6 +418,12 @@ function WebConnections({ onChange }: { onChange: () => void }) {
         <input type="password" autoComplete="new-password" placeholder="Password" aria-label="Password" value={cred.password} onChange={e => setCred({ ...cred, password: e.target.value })} style={{ width: 140 }} /></>}
       {cred.kind === "header" && <><input placeholder="Header name, e.g. X-Api-Key" aria-label="Header name" value={cred.header} onChange={e => setCred({ ...cred, header: e.target.value })} style={{ width: 180 }} />
         <input type="password" autoComplete="off" placeholder="Value" aria-label="Header value" value={cred.value} onChange={e => setCred({ ...cred, value: e.target.value })} style={{ width: 160 }} /></>}
+      <select aria-label="Paged API" value={pg.type} onChange={e => setPg({ ...pg, type: e.target.value })}>
+        <option value="none">A single file</option><option value="next_url">Paged API: link to next page</option><option value="page">Paged API: page numbers</option><option value="cursor">Paged API: cursor</option></select>
+      {pg.type !== "none" && <input aria-label="Records field" placeholder="Where the records are, e.g. data.items (blank = whole answer)" value={pg.records_field} onChange={e => setPg({ ...pg, records_field: e.target.value })} style={{ width: 300 }} />}
+      {pg.type === "next_url" && <input aria-label="Next field" placeholder="next" value={pg.next_field} onChange={e => setPg({ ...pg, next_field: e.target.value })} style={{ width: 110 }} />}
+      {pg.type === "cursor" && <><input aria-label="Cursor field" placeholder="next_cursor" value={pg.cursor_field} onChange={e => setPg({ ...pg, cursor_field: e.target.value })} style={{ width: 130 }} />
+        <input aria-label="Cursor parameter" placeholder="cursor" value={pg.param} onChange={e => setPg({ ...pg, param: e.target.value })} style={{ width: 110 }} /></>}
       <button onClick={connect} disabled={!name.trim() || !url.trim()}>Connect and fetch</button></p>
     {msg && <p role="status" data-testid="web-msg">{msg}</p>}
     {rows.length > 0 && <table><thead><tr><th>Source</th><th>State</th><th>Schedule</th><th /></tr></thead><tbody>{rows.map(r => (
@@ -1011,6 +1018,40 @@ function Users() {
   </div>);
 }
 
+function CustomRules() {
+  const [d, setD] = useState<any>(null);
+  const [rules, setRules] = useState<any[]>([]);
+  const [msg, setMsg] = useState("");
+  const [res, setRes] = useState<any[]>([]);
+  const [admin, setAdmin] = useState(false);
+  useEffect(() => {
+    api("/quality-rules/custom").then(r => { setD(r); setRules(r.rules); }).catch(e => setMsg(e.message));
+    api("/auth/me").then(r => setAdmin(r.role === "admin")).catch(() => {});
+  }, []);
+  if (!d) return null;
+  const upd = (i: number, k: string, v: any) => setRules(rules.map((r, j) => j === i ? { ...r, [k]: v } : r));
+  const needsValue = (c: string) => ["min", "max", "one_of", "not_before"].includes(c);
+  const payload = () => rules.map(r => ({ ...r, value: r.check === "one_of" && typeof r.value === "string" ? r.value.split(",").map((x: string) => x.trim()).filter(Boolean) : r.value }));
+  const test = async () => { try { setRes((await api("/quality-rules/custom/test", { method: "POST", body: JSON.stringify({ rules: payload() }) })).results); setMsg(""); } catch (e: any) { setMsg(e.message); } };
+  const save = async () => { try { setRules((await api("/quality-rules/custom", { method: "PUT", body: JSON.stringify({ rules: payload() }) })).rules); setMsg("Saved. Rules apply to models built from now on."); } catch (e: any) { setMsg(e.message); } };
+  return (<div style={card} data-testid="custom-rules">
+    <h3 style={{ marginTop: 0 }}>Your own data checks</h3>
+    <small>Pick a column and a check; the result appears with the other quality results when a model is built. Up to {d.max}.</small>
+    {rules.map((r, i) => (<p key={i} style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+      <input aria-label="Rule name" placeholder="Name" value={r.name} disabled={!admin} onChange={e => upd(i, "name", e.target.value)} style={{ width: 150 }} />
+      <select aria-label="Column" value={r.column} disabled={!admin} onChange={e => upd(i, "column", e.target.value)}>{d.columns.map((c: string) => <option key={c}>{c}</option>)}</select>
+      <select aria-label="Check" value={r.check} disabled={!admin} onChange={e => upd(i, "check", e.target.value)}>{d.checks.map((c: string) => <option key={c}>{c}</option>)}</select>
+      {needsValue(r.check) && <input aria-label="Value" placeholder={r.check === "one_of" ? "a, b, c" : r.check === "not_before" ? "2020-01-01" : "number"} disabled={!admin}
+        value={Array.isArray(r.value) ? r.value.join(", ") : r.value ?? ""} onChange={e => upd(i, "value", e.target.value)} style={{ width: 160 }} />}
+      <select aria-label="If broken" value={r.severity} disabled={!admin} onChange={e => upd(i, "severity", e.target.value)}><option>warn</option><option>fail</option></select>
+      {admin && <button onClick={() => setRules(rules.filter((_, j) => j !== i))} style={{ background: "#6b7280" }}>Remove</button>}</p>))}
+    {admin && <p><button onClick={() => setRules([...rules, { name: "", column: d.columns[0], check: "not_blank", value: null, severity: "warn" }])} disabled={rules.length >= d.max}>Add a check</button>{" "}
+      <button onClick={test}>Try on current data</button> <button onClick={save}>Save</button></p>}
+    {res.map(x => <p key={x.rule}><small>{x.status === "pass" ? "✓" : x.status === "fail" ? "✗" : "!"} {x.message}</small></p>)}
+    {msg && <p role="status">{msg}</p>}
+  </div>);
+}
+
 function QualityRules() {
   const [f, setF] = useState<any>(null); const [msg, setMsg] = useState("");
   useEffect(() => { api("/quality-rules").then(r => setF({ ...r.settings, note: r.note })).catch(e => setMsg(e.message)); }, []);
@@ -1125,7 +1166,7 @@ function Settings() {
       Require two-step sign-in for everyone in this organisation</label>
     <p style={{ margin: "0 0 8px", fontSize: 13 }}>People who have not set it up can only reach the set-up screen until they do. You must have it on for your own account first. People who sign in through a company identity provider use that provider's own checks.</p>
     <button onClick={save} disabled={!loaded || role !== "admin"}>Save settings</button> {msg && <span role="status">{msg}</span>}
-  </div>{role === "admin" && <QualityRules />}{role === "admin" && <Classification />}{role === "admin" && <ProductAnalytics />}{role === "admin" && <YourData />}</>);
+  </div>{role === "admin" && <><QualityRules /><CustomRules /></>}{role === "admin" && <Classification />}{role === "admin" && <ProductAnalytics />}{role === "admin" && <YourData />}</>);
 }
 
 function WorkspaceSwitcher({ onSwitched }: { onSwitched: () => void }) {

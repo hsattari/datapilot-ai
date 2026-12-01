@@ -290,3 +290,86 @@ def test_bad_credentials_input_and_unreadable_key(client, serve, monkeypatch):
     monkeypatch.setattr(get_settings(), "mfa_encryption_key", "a-different-key-that-is-long-enough-1234")
     r = client.post(f"/api/v1/data-sources/{sid}/sync", headers=h)
     assert r.status_code == 422 and "Enter them again" in r.text
+
+
+# ---- paginated JSON APIs -------------------------------------------------------------------------------------------------
+
+def paged(monkeypatch, handler):
+    real = netguard.fetch
+    monkeypatch.setattr(netguard, "fetch", lambda url, **kw: real(url, **{**kw, "transport": mock(handler)}))
+
+
+def rows(n, start=1):
+    return [{"order_id": f"P{i}", "order_date": "2026-01-10", "net_sales": 10 * i, "cost": 5 * i} for i in range(start, start + n)]
+
+
+def test_next_url_pages_are_combined_and_ingested(client, monkeypatch):
+    import json as _j
+    calls = []
+    def h(req):
+        calls.append(str(req.url))
+        page = int(dict(req.url.params).get("p", 1))
+        body = {"data": {"items": rows(2, 1 + (page - 1) * 2)}, "next": f"/api/orders?p={page + 1}" if page < 3 else None}
+        return httpx.Response(200, content=_j.dumps(body), headers={"content-type": "application/json"})
+    paged(monkeypatch, h)
+    hd, sid = setup_source(client, "pg@con.test", "Pg")
+    r = client.put(f"/api/v1/data-sources/{sid}/connection", headers=hd, json={
+        "url": "https://files.example.com/api/orders", "pagination": {"type": "next_url", "records_field": "data.items", "next_field": "next"}})
+    assert r.status_code == 200 and r.json()["pagination"]["type"] == "next_url"
+    s = client.post(f"/api/v1/data-sources/{sid}/sync", headers=hd)
+    assert s.status_code == 202 and len(calls) == 3
+    run_jobs()
+    assert client.get(f"/api/v1/jobs/{s.json()['job_id']}", headers=hd).json()["status"] == "succeeded"
+    assert client.post(f"/api/v1/data-sources/{sid}/sync", headers=hd).json()["status"] == "unchanged"
+
+
+def test_page_number_and_cursor_styles(client, monkeypatch):
+    import json as _j
+    seen = []
+    def h(req):
+        q = dict(req.url.params)
+        seen.append(q)
+        if "cursor" in q or "after" in q:
+            cur = q.get("after")
+            body = {"results": rows(2, 1 if cur is None else 3), "next_cursor": "c2" if cur is None else None}
+            if cur is None:
+                body["next_cursor"] = "c2"
+            return httpx.Response(200, content=_j.dumps(body), headers={"content-type": "application/json"})
+        pg = int(q.get("page", 1))
+        return httpx.Response(200, content=_j.dumps(rows(2, 1 + pg * 2) if pg < 3 else []), headers={"content-type": "application/json"})
+    paged(monkeypatch, h)
+    hd, sid = setup_source(client, "pg2@con.test", "Pg2")
+    assert client.put(f"/api/v1/data-sources/{sid}/connection", headers=hd, json={
+        "url": "https://files.example.com/api/o", "pagination": {"type": "page", "start": 1}}).status_code == 200
+    assert client.post(f"/api/v1/data-sources/{sid}/sync", headers=hd).status_code == 202
+    assert [x.get("page") for x in seen] == ["1", "2", "3"]                      # stops at the first empty page
+    seen.clear()
+    assert client.put(f"/api/v1/data-sources/{sid}/connection", headers=hd, json={
+        "url": "https://files.example.com/api/o?cursor=", "pagination": {"type": "cursor", "param": "after", "records_field": "results"}}).status_code == 200
+    assert client.post(f"/api/v1/data-sources/{sid}/sync", headers=hd).status_code == 202
+    assert [x.get("after") for x in seen] == [None, "c2"]
+
+
+def test_pagination_safety_other_server_loops_limits_and_bad_input(client, monkeypatch):
+    import json as _j
+    state = {"mode": "other"}
+    def h(req):
+        if state["mode"] == "other":
+            body = {"data": rows(1), "next": "https://evil.example.com/steal"}
+        elif state["mode"] == "loop":
+            body = {"data": rows(1), "next": "/p"}
+        else:
+            body = {"data": rows(1), "next": None}
+        return httpx.Response(200, content=_j.dumps(body), headers={"content-type": "application/json"})
+    paged(monkeypatch, h)
+    hd, sid = setup_source(client, "pg3@con.test", "Pg3")
+    cfg = {"url": "https://files.example.com/p", "credential": {"kind": "bearer", "token": "T0KEN-xxxxxxxxxx"},
+           "pagination": {"type": "next_url", "records_field": "data"}}
+    assert client.put(f"/api/v1/data-sources/{sid}/connection", headers=hd, json=cfg).status_code == 200
+    r = client.post(f"/api/v1/data-sources/{sid}/sync", headers=hd)
+    assert r.status_code == 422 and "different server" in r.text
+    state["mode"] = "loop"
+    assert client.post(f"/api/v1/data-sources/{sid}/sync", headers=hd).status_code == 202        # loop detected: one page, no hang
+    for bad in ({"type": "weird"}, {"type": "page", "param": "a b"}, {"type": "page", "max_pages": 500}, {"type": "next_url", "records_field": "x;y"},
+                {"type": "cursor", "extra": 1}):
+        assert client.put(f"/api/v1/data-sources/{sid}/connection", headers=hd, json={**cfg, "pagination": bad}).status_code == 422
