@@ -202,6 +202,13 @@ function Dashboards() {
     try { const d = await api("/dashboards", { method: "POST", body: JSON.stringify({ title, tiles }) }); setBuilding(false); setMsg(""); await load(d.id); }
     catch (e: any) { setMsg(e.message); }
   };
+  const [editing, setEditing] = useState(false);
+  const relayout = async (tiles: any[]) => {
+    try { await api(`/dashboards/${view.id}`, { method: "PUT", body: JSON.stringify({ title: view.title, tiles }) }); setMsg(""); await show(view.id); }
+    catch (e: any) { setMsg(e.message); }
+  };
+  const move = (i: number, d: number) => { const t = [...view.tiles]; const j = i + d; if (j < 0 || j >= t.length) return; [t[i], t[j]] = [t[j], t[i]]; relayout(t); };
+  const drop = (i: number) => { if (view.tiles.length > 1) relayout(view.tiles.filter((_: any, j: number) => j !== i)); };
   const del = async (id: string) => { try { await api(`/dashboards/${id}`, { method: "DELETE" }); setMsg(""); await load(); } catch (e: any) { setMsg(e.message); } };
   return (<>
     <div style={card}>
@@ -222,8 +229,13 @@ function Dashboards() {
     </div>}
     {view && <div data-testid="dashboard-view">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}><h3 style={{ margin: 0 }}>{view.title}</h3>
-        <button onClick={() => del(view.id)} style={{ background: "#6b7280" }}>Delete dashboard</button></div>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))", gap: 16 }}>{view.rendered.map((t: any, i: number) => <TileView key={i} t={t} />)}</div>
+        <span><button onClick={() => setEditing(!editing)} style={{ background: "#6b7280" }}>{editing ? "Done" : "Arrange tiles"}</button>{" "}
+        <button onClick={() => del(view.id)} style={{ background: "#6b7280" }}>Delete dashboard</button></span></div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))", gap: 16 }}>{view.rendered.map((t: any, i: number) => (<div key={i}>
+        {editing && <div style={{ marginBottom: 4 }}><button aria-label="Move tile earlier" onClick={() => move(i, -1)} disabled={i === 0}>←</button>{" "}
+          <button aria-label="Move tile later" onClick={() => move(i, 1)} disabled={i === view.rendered.length - 1}>→</button>{" "}
+          <button aria-label="Remove tile" onClick={() => drop(i)} disabled={view.rendered.length < 2} style={{ background: "#6b7280" }}>Remove</button></div>}
+        <TileView t={t} /></div>))}</div>
     </div>}
     {!view && !building && <div style={card}>No dashboards yet. Create an overview to see your approved metrics at a glance.</div>}
   </>);
@@ -813,6 +825,8 @@ function Reports() {
   const refresh = useCallback(() => api("/reports").then(setRows), []);
   useEffect(() => { refresh().catch(e => setMsg(e.message)); }, [refresh]);
   const run = async (id: string) => setResult(await api(`/reports/${id}/run`).catch(e => ({ outcome: "error", message: e.message })));
+  const setSched = async (id: string, v: string) => { try { await api(`/reports/${id}/schedule`, { method: "PUT", body: JSON.stringify({ schedule: v || null }) }); setMsg(v ? `This report will be e-mailed to you ${v}.` : "E-mail schedule removed."); await refresh(); } catch (e: any) { setMsg(e.message); } };
+  const sendNow = async (id: string) => { try { await api(`/reports/${id}/send`, { method: "POST" }); setMsg("Sent to your e-mail address."); } catch (e: any) { setMsg(e.message); } };
   const del = async (id: string) => { try { await api(`/reports/${id}`, { method: "DELETE" }); setResult(null); await refresh(); } catch (e: any) { setMsg(e.message); } };
   return (<>
     <Recommendations />
@@ -823,7 +837,9 @@ function Reports() {
       {msg && <p role="alert">{msg}</p>}
       {!rows.length && <p>No reports yet. Ask a question under Ask Your Data and choose Save as report.</p>}
       <table><tbody>{rows.map(r => <tr key={r.id}><td><b>{r.title}</b><br /><small>{r.question}</small></td>
-        <td><button onClick={() => run(r.id)}>Run</button> <button onClick={() => del(r.id)}>Delete</button></td></tr>)}</tbody></table>
+        <td><button onClick={() => run(r.id)}>Run</button> <button onClick={() => del(r.id)}>Delete</button>
+          {r.mine && <> <select aria-label={`E-mail schedule for ${r.title}`} value={r.schedule || ""} onChange={e => setSched(r.id, e.target.value)}><option value="">No e-mail</option><option value="weekly">E-mail weekly</option><option value="monthly">E-mail monthly</option></select>
+          {" "}<button onClick={() => sendNow(r.id)} style={{ background: "#6b7280" }}>E-mail me now</button></>}</td></tr>)}</tbody></table>
     </div>
     {result && <div style={card} data-testid="report-result"><h3 style={{ marginTop: 0 }}>{result.title}</h3><ResultTable a={result} /></div>}
   </>);

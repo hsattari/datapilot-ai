@@ -121,3 +121,16 @@ def test_deleting_a_dashboard_is_logged(client):
     assert client.delete(f"/api/v1/dashboards/{d['id']}", headers=h).status_code == 204
     acts = [a["action"] for a in client.get("/api/v1/activity", headers=h).json()]
     assert "dashboard.auto_created" in acts and "dashboard.deleted" in acts
+
+
+def test_dashboard_layout_can_be_reordered_and_edited(client):
+    from .test_insights import steady, tenant
+    h = tenant(client, steady(), org="Lay", email="a@lay.test")
+    d = client.post("/api/v1/dashboards", headers=h, json={"title": "T", "tiles": [{"kind": "metric", "metric": "net_revenue"}, {"kind": "metric", "metric": "orders"}]}).json()
+    r = client.put(f"/api/v1/dashboards/{d['id']}", headers=h, json={"title": "Renamed", "tiles": list(reversed(d["tiles"]))})
+    assert r.status_code == 200 and r.json()["title"] == "Renamed" and [t["metric"] for t in r.json()["tiles"]] == ["orders", "net_revenue"]
+    got = client.get(f"/api/v1/dashboards/{d['id']}", headers=h).json()
+    assert [t["title"] for t in got["rendered"]][0].lower().startswith("orders")
+    assert client.put(f"/api/v1/dashboards/{d['id']}", headers=h, json={"title": "x", "tiles": [{"kind": "metric", "metric": "nope"}]}).status_code == 422
+    h2, _ = register(client, "Lay2", "b@lay.test")
+    assert client.put(f"/api/v1/dashboards/{d['id']}", headers=h2, json={"title": "x", "tiles": d["tiles"]}).status_code == 404

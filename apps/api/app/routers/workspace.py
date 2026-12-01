@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from .. import models as m
 from ..db import get_db
 from ..deps import Principal, get_principal, require_admin, require_writer
-from ..services import insights, quality
+from ..services import insights, mailer, quality, report_delivery
 from ..services import quotas
 from ..services.alerts import evaluate_alert
 from ..services import aibudget
@@ -73,35 +73,47 @@ def create_report(body: ReportIn, p: Principal = Depends(require_writer), db: Se
 @router.get("/reports")
 def list_reports(p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
     rows = db.scalars(select(m.Report).where(m.Report.tenant_id == p.tenant_id).order_by(m.Report.created_at.desc()))
-    return [{"id": r.id, "title": r.title, "question": r.question, "created_at": r.created_at.isoformat()} for r in rows]
+    return [{"id": r.id, "title": r.title, "question": r.question, "created_at": r.created_at.isoformat(),
+             "schedule": r.schedule, "mine": r.created_by == p.user_id} for r in rows]
 
 
 @router.get("/reports/{report_id}/run")
 def run_report(report_id: str, p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
     r = owned(db, m.Report, report_id, p.tenant_id)
-    if r.plan.get("intent") == "explain_change":
-        try:   # metric approval is re-checked inside, exactly as for any other report
-            out = insights.explain_change(db, p, r.plan["metric"], int(r.plan.get("months", 1)))
-        except insights.NotEnoughData as e:
-            return {"outcome": "clarification", "message": str(e), "title": r.title}
-        except QueryRejected as e:
-            return {"outcome": "refusal", "message": str(e), "title": r.title}
-        except Exception:
-            return {"outcome": "clarification", "title": r.title,
-                    "message": "No approved data model is available for this report right now."}
+    out = report_delivery.run_saved(db, p, r)
+    if out["outcome"] in ("explanation", "answered"):
         audit(db, p, "report.run", report_id=r.id)
         db.commit()
-        return {"outcome": "explanation", "title": r.title, **out}
-    try:
-        out = run_plan(db, p, Plan(**r.plan))  # metric approval and dimensions are re-checked on every run
-    except QueryRejected as e:
-        return {"outcome": "refusal", "message": str(e), "title": r.title}
-    except Exception:
-        return {"outcome": "clarification", "title": r.title,
-                "message": "No approved data model is available for this report right now."}
-    audit(db, p, "report.run", report_id=r.id)
+    return out
+
+
+class ScheduleIn(BaseModel):
+    schedule: Literal["weekly", "monthly"] | None = None
+
+
+@router.put("/reports/{report_id}/schedule")
+def set_schedule(report_id: str, body: ScheduleIn, p: Principal = Depends(require_writer), db: Session = Depends(get_db)):
+    """Only the person who saved the report can have it mailed to them."""
+    r = owned(db, m.Report, report_id, p.tenant_id)
+    if r.created_by != p.user_id:
+        raise HTTPException(403, "Only the person who saved this report can schedule it (it is e-mailed to them).")
+    r.schedule = body.schedule
+    audit(db, p, "report.scheduled", report_id=r.id, schedule=body.schedule)
     db.commit()
-    return {"outcome": "answered", "title": r.title, "plan": r.plan, **out}
+    return {"id": r.id, "schedule": r.schedule, "mail_configured": mailer.enabled()}
+
+
+@router.post("/reports/{report_id}/send")
+def send_now(report_id: str, p: Principal = Depends(require_writer), db: Session = Depends(get_db)):
+    r = owned(db, m.Report, report_id, p.tenant_id)
+    if r.created_by != p.user_id:
+        raise HTTPException(403, "Only the person who saved this report can have it mailed to them.")
+    status = report_delivery.send_report(db, r)
+    db.commit()
+    if status != "sent":
+        raise HTTPException(409, {"no_mail_server": "No mail server is set up, so nothing was sent.",
+                                  "not_available": "The report cannot run right now, so nothing was sent."}.get(status, "Nothing was sent."))
+    return {"status": "sent"}
 
 
 @router.delete("/reports/{report_id}", status_code=204)

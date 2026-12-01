@@ -4,7 +4,7 @@ import time
 
 from .db import SessionLocal
 from .config import get_settings
-from .services import connectors, health, summaries
+from .services import connectors, health, report_delivery, summaries
 from .services.alerts import run_due_alerts
 from .services.ingestion import run_pending
 from .services.lifecycle import purge_expired
@@ -37,6 +37,7 @@ def main(poll_seconds: float = 2.0) -> None:
                     new_issues = health.record_new_issues(db)
                     made = summaries.run_weekly(db)
                     synced = connectors.run_due(db)
+                    report_delivery.run_due(db)
                 last_monitor = time.monotonic()
                 if new_issues or made or synced:
                     log.info("monitoring: %d new issue(s), %d summary(ies), %d web sync(s)", new_issues, made, synced)

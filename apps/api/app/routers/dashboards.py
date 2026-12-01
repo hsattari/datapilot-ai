@@ -133,6 +133,16 @@ def get_dashboard(dashboard_id: str, p: Principal = Depends(get_principal), db: 
     return {**_json(d), "rendered": tiles}
 
 
+@router.put("/dashboards/{dashboard_id}")
+def update_dashboard(dashboard_id: str, body: DashboardIn, p: Principal = Depends(require_writer), db: Session = Depends(get_db)):
+    """Rename, reorder, add or remove tiles. Tiles are validated exactly as when creating."""
+    d = owned(db, m.Dashboard, dashboard_id, p.tenant_id)
+    d.title, d.tiles = body.title, _validate(db, p, body.tiles)
+    audit(db, p, "dashboard.updated", title=d.title, tiles=len(d.tiles))
+    db.commit()
+    return _json(d)
+
+
 @router.delete("/dashboards/{dashboard_id}", status_code=204)
 def delete_dashboard(dashboard_id: str, p: Principal = Depends(require_writer), db: Session = Depends(get_db)):
     d = owned(db, m.Dashboard, dashboard_id, p.tenant_id)

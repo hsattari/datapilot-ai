@@ -259,6 +259,8 @@ class Report(Base):
     plan: Mapped[dict] = mapped_column(JSON, default=dict)
     created_by: Mapped[str] = mapped_column(String(36))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+    schedule: Mapped[str | None] = mapped_column(String(10), nullable=True)      # weekly | monthly: e-mailed to the creator
+    last_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Alert(Base):
