@@ -144,3 +144,21 @@ def fetch(url: str, *, max_bytes: int, timeout: float = 20.0, allow_http: bool =
         finally:
             client.close()
     raise UrlRejected(f"Too many redirects (more than {MAX_REDIRECTS}).")
+
+
+def post_json(url: str, payload: dict, *, timeout: float = 10.0, transport: httpx.BaseTransport | None = None) -> bool:
+    """One JSON POST to a public https address (chat webhooks). Same address checks as fetch(); redirects are NOT followed
+    (a redirect could point inside the network); only 2xx counts as delivered. Never raises."""
+    try:
+        scheme, host, port = check_url(url, False)
+        ip = check_host(host, port)
+        client = httpx.Client(transport=transport or httpx.HTTPTransport(), follow_redirects=False,
+                              timeout=httpx.Timeout(timeout), trust_env=False)
+        try:
+            r = client.post(httpx.URL(url).copy_with(host=ip), json=payload, headers={"Host": host, "User-Agent": "DataPilotAI-notify/1"},
+                            extensions={"sni_hostname": host})
+            return 200 <= r.status_code < 300
+        finally:
+            client.close()
+    except (UrlRejected, httpx.HTTPError):
+        return False

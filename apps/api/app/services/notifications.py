@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from .. import models as m
 from ..config import get_settings
-from . import mailer
+from . import mailer, netguard, secretbox
 
 KINDS = ("alerts", "weekly_summary")
 
@@ -24,13 +24,22 @@ def recipients(db: Session, tenant_id: str) -> list[str]:
                              .where(m.TenantMembership.tenant_id == tenant_id, m.TenantMembership.role == "admin")).all())
 
 
+def webhook_url(t: m.Tenant) -> str | None:
+    sealed = (t.notifications or {}).get("webhook")
+    got = secretbox.unseal("webhook", sealed) if sealed else None
+    return got["url"] if got else None
+
+
 def _deliver(db: Session, tenant_id: str, kind: str, subject: str, body: str) -> int:
     t = db.get(m.Tenant, tenant_id)
-    if t is None or not prefs(t)[kind] or not mailer.enabled():
+    if t is None or not prefs(t)[kind]:
         return 0
-    sent = sum(1 for to in recipients(db, tenant_id) if mailer.send(to, subject, body))
-    db.add(m.AuditEvent(tenant_id=tenant_id, action="notification.sent", detail={"kind": kind, "recipients": sent}))
-    return sent
+    sent = sum(1 for to in recipients(db, tenant_id) if mailer.send(to, subject, body)) if mailer.enabled() else 0
+    hook = webhook_url(t)
+    posted = 1 if hook and netguard.post_json(hook, {"text": f"{subject}\n\n{body}"}) else 0   # Teams and Slack both accept {"text": ...}
+    if sent or posted or mailer.enabled():
+        db.add(m.AuditEvent(tenant_id=tenant_id, action="notification.sent", detail={"kind": kind, "recipients": sent, "webhook": posted}))
+    return sent + posted
 
 
 def _link() -> str:

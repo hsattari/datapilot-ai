@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from urllib.parse import urlsplit
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
@@ -329,15 +331,55 @@ class NotificationsIn(BaseModel):
 def get_notifications(p: Principal = Depends(require_admin), db: Session = Depends(get_db)):
     from ..services import mailer, notifications
     t = db.get(m.Tenant, p.tenant_id)
-    return {**notifications.prefs(t), "mail_configured": mailer.enabled(), "recipients": len(notifications.recipients(db, p.tenant_id))}
+    hook = notifications.webhook_url(t)
+    return {**notifications.prefs(t), "mail_configured": mailer.enabled(), "recipients": len(notifications.recipients(db, p.tenant_id)),
+            "webhook": urlsplit(hook).hostname if hook else None}
 
 
 @router.put("/notifications")
 def put_notifications(body: NotificationsIn, p: Principal = Depends(require_admin), db: Session = Depends(get_db)):
     from ..services import notifications
     t = db.get(m.Tenant, p.tenant_id)
-    new = {**notifications.prefs(t), **body.model_dump(exclude_none=True)}
+    new = {**(t.notifications or {}), **notifications.prefs(t), **body.model_dump(exclude_none=True)}
     t.notifications = new
-    audit(db, p, "notifications.updated", **new)
+    audit(db, p, "notifications.updated", **{k: v for k, v in new.items() if k in notifications.KINDS})
     db.commit()
     return get_notifications(p, db)
+
+
+class WebhookIn(BaseModel):
+    url: str | None = Field(default=None, max_length=2000)
+
+
+@router.put("/notifications/webhook")
+def put_webhook(body: WebhookIn, p: Principal = Depends(require_admin), db: Session = Depends(get_db)):
+    """A Teams / Slack incoming-webhook address. The address is a secret: sealed at rest, never returned (only its host)."""
+    from ..services import netguard, notifications, secretbox
+    t = db.get(m.Tenant, p.tenant_id)
+    cur = dict(t.notifications or {})
+    if body.url:
+        try:
+            netguard.check_host(*netguard.check_url(body.url.strip(), False)[1:])
+        except netguard.UrlRejected as e:
+            raise HTTPException(422, str(e)) from None
+        cur["webhook"] = secretbox.seal("webhook", {"url": body.url.strip()})
+    else:
+        cur.pop("webhook", None)
+    t.notifications = cur
+    audit(db, p, "notifications.webhook", set=bool(body.url))
+    db.commit()
+    return get_notifications(p, db)
+
+
+@router.post("/notifications/test")
+def test_notifications(p: Principal = Depends(require_admin), db: Session = Depends(get_db)):
+    """Send a test message through every configured channel (e-mail to the administrators, chat webhook)."""
+    from ..services import netguard, notifications
+    t = db.get(m.Tenant, p.tenant_id)
+    text = f"Test message from DataPilot AI for {t.name}. If you can read this, notifications are working."
+    sent = sum(1 for to in notifications.recipients(db, p.tenant_id) if mailer.send(to, f"[{t.name}] Test notification", text)) if mailer.enabled() else 0
+    hook = notifications.webhook_url(t)
+    posted = bool(hook and netguard.post_json(hook, {"text": text}))
+    if not sent and not posted:
+        raise HTTPException(409, "Nothing was sent: set up the mail server or a chat webhook first, or the destination refused the message.")
+    return {"emails": sent, "webhook": posted}

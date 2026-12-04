@@ -311,15 +311,20 @@ function Forecast() {
 
 function Notifications() {
   const [n, setN] = useState<any>(null);
+  const [hook, setHook] = useState("");
   const [msg, setMsg] = useState("");
   useEffect(() => { api("/notifications").then(setN).catch(() => {}); }, []);
   if (!n) return null;
   const set = async (k: string, v: boolean) => { try { setN(await api("/notifications", { method: "PUT", body: JSON.stringify({ [k]: v }) })); setMsg(""); } catch (e: any) { setMsg(e.message); } };
   return (<div style={card} data-testid="notifications">
     <h3 style={{ marginTop: 0 }}>E-mail notifications</h3>
-    <small>Sent to the {n.recipients} administrator{n.recipients === 1 ? "" : "s"} of this workspace.{!n.mail_configured && " No mail server is set up yet, so nothing is sent (see the set-up guide)."}</small>
+    <small>Sent by e-mail to the {n.recipients} administrator{n.recipients === 1 ? "" : "s"} of this workspace{n.webhook ? " and to your chat channel" : ""}.{!n.mail_configured && !n.webhook && " No mail server or chat webhook is set up yet, so nothing is sent (see the set-up guide)."}</small>
     <p><label><input type="checkbox" checked={n.alerts} onChange={e => set("alerts", e.target.checked)} style={{ display: "inline", width: "auto" }} /> When an alert triggers or recovers</label></p>
     <p><label><input type="checkbox" checked={n.weekly_summary} onChange={e => set("weekly_summary", e.target.checked)} style={{ display: "inline", width: "auto" }} /> The weekly summary</label></p>
+    <p><input aria-label="Chat webhook address" type="password" autoComplete="off" placeholder={n.webhook ? `Chat webhook set (${n.webhook}); paste a new address to replace` : "Teams or Slack incoming-webhook address (optional)"} value={hook} onChange={e => setHook(e.target.value)} />
+      <button disabled={!hook.trim()} onClick={async () => { try { setN(await api("/notifications/webhook", { method: "PUT", body: JSON.stringify({ url: hook.trim() }) })); setHook(""); setMsg("Chat webhook saved."); } catch (e: any) { setMsg(e.message); } }}>Save webhook</button>{" "}
+      {n.webhook && <button style={{ background: "#6b7280" }} onClick={async () => { try { setN(await api("/notifications/webhook", { method: "PUT", body: JSON.stringify({ url: null }) })); setMsg("Chat webhook removed."); } catch (e: any) { setMsg(e.message); } }}>Remove</button>}{" "}
+      <button style={{ background: "#6b7280" }} onClick={async () => { try { const r = await api("/notifications/test", { method: "POST" }); setMsg(`Test sent: ${r.emails} e-mail(s)${r.webhook ? ", chat message" : ""}.`); } catch (e: any) { setMsg(e.message); } }}>Send a test</button></p>
     {msg && <p role="alert">{msg}</p>}
   </div>);
 }

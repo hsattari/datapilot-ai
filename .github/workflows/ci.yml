@@ -21,6 +21,8 @@ jobs:
       - run: pip install dbt-duckdb duckdb
       - name: dbt template builds, reconciles and tests can fail
         run: python dbt/check_template.py
+      - name: Check the services (invoice) dbt template
+        run: python dbt/check_services_template.py
   postgres:
     runs-on: ubuntu-latest
     services:

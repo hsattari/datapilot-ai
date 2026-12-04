@@ -63,3 +63,4 @@ The server fetches addresses that customers enter, so `services/netguard.py` app
 - **Customer-written quality rules**: only a fixed set of checks over known columns; values are validated against a strict whitelist and numbers/dates parsed, so customer input is never concatenated into SQL as free text.
 - **Paged API sources**: every page passes the same address checks and the remaining size budget; a next-page link to another server is refused (credentials never leave the first server); loops stop; at most 50 pages.
 - **Scheduled report e-mail**: sent only to the report's creator, run under their current role (lost access = nothing sent), schedule settable only by the creator, audit holds the report id only.
+- **Chat webhook**: the address is a credential, so it is sealed like connector credentials and only its host is ever shown; posts go through the same private-address checks as web-address sources and never follow redirects.

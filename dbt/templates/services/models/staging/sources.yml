@@ -1,0 +1,16 @@
+version: 2
+sources:
+  - name: raw_services
+    description: >
+      Bronze table loaded by the DataPilot ingestion worker from an invoice export of a services business
+      (consulting, agency, clinic, repairs). One row per invoice line; credit notes are negative amounts.
+    tables:
+      - name: invoices
+        columns:
+          - name: invoice_id
+          - name: invoice_date
+          - name: amount
+          - name: delivery_cost
+          - name: service
+          - name: office
+          - name: client

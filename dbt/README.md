@@ -10,3 +10,8 @@ Run (requires `pip install dbt-duckdb`; validate against your dbt version/adapte
 
 The API's Starter profile performs the same silver/gold logic in
 `apps/api/app/services/analytics_store.py`; dbt is the path for Databricks/Fabric targets.
+
+
+## Templates
+- `templates/retail`: orders, products, customers (`python dbt/check_template.py`).
+- `templates/services`: invoices of a services business (consulting, agency, clinic, repairs), renamed to the same sales contract: invoice -> order, service -> product, office -> region, client -> customer, delivery cost -> cost of goods sold (`python dbt/check_services_template.py`).
