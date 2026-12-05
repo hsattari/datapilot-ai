@@ -95,9 +95,9 @@ def set_recommendation_status(rec_id: str, body: ActionIn, p: Principal = Depend
 
 
 @router.get("/forecast")
-def get_forecast(metric: str, months: int = 3, p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
+def get_forecast(metric: str, months: int = 3, method: str = "auto", p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
     try:
-        return insights.forecast(db, p, metric, months)
+        return insights.forecast(db, p, metric, months, method)
     except insights.NotEnoughData as e:
         raise HTTPException(422, str(e)) from None
     except QueryRejected as e:

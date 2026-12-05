@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from .. import models as m
 from ..config import get_settings
 from ..db import get_db
-from ..deps import Principal, require_admin
+from ..deps import Principal, get_principal, require_admin
 from ..security import create_token, hash_password
 from ..services import mailer, quotas, ratelimit
 from ..services.common import audit
@@ -56,8 +56,10 @@ class InviteIn(BaseModel):
 def invite(body: InviteIn, p: Principal = Depends(require_admin), db: Session = Depends(get_db)):
     s = get_settings()
     email = body.email.lower()
-    if db.scalar(select(m.User).where(m.User.email == email)):
-        raise HTTPException(409, "This e-mail address already has an account")
+    existing = db.scalar(select(m.User).where(m.User.email == email))
+    if existing and db.scalar(select(m.TenantMembership).where(m.TenantMembership.user_id == existing.id,
+                                                                m.TenantMembership.tenant_id == p.tenant_id)):
+        raise HTTPException(409, "This person is already a member of this workspace")
     quotas.enforce(db, p.tenant_id, "users")
     for old in db.scalars(select(m.Invitation).where(m.Invitation.tenant_id == p.tenant_id, m.Invitation.email == email,
                                                      m.Invitation.accepted_at.is_(None), m.Invitation.revoked_at.is_(None))):
@@ -113,7 +115,8 @@ def _valid(db: Session, token: str) -> m.Invitation:
 @router.get("/auth/invitation", dependencies=[AUTH_LIMIT])
 def preview(token: str, db: Session = Depends(get_db)):
     i = _valid(db, token)
-    return {"email": i.email, "role": i.role, "organisation": db.get(m.Tenant, i.tenant_id).name}
+    exists = db.scalar(select(m.User.id).where(m.User.email == i.email)) is not None
+    return {"email": i.email, "role": i.role, "organisation": db.get(m.Tenant, i.tenant_id).name, "existing_account": exists}
 
 
 @router.post("/auth/accept-invitation", dependencies=[AUTH_LIMIT])
@@ -129,3 +132,24 @@ def accept(body: AcceptIn, db: Session = Depends(get_db)):
     db.add(m.AuditEvent(tenant_id=i.tenant_id, user_id=u.id, action="invitation.accepted", detail={"role": i.role}))
     db.commit()
     return {"token": create_token(u.id)}
+
+
+class JoinIn(BaseModel):
+    token: str = Field(min_length=20, max_length=200)
+
+
+@router.post("/auth/accept-invitation/signed-in", dependencies=[AUTH_LIMIT])
+def accept_signed_in(body: JoinIn, p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
+    """A person who already has an account joins another workspace. They must be signed in AS the invited address (so the
+    link alone, e.g. a forwarded e-mail, is not enough), and the link is single-use as for new accounts."""
+    i = _valid(db, body.token)
+    user = db.get(m.User, p.user_id)
+    if user is None or user.email != i.email:
+        raise HTTPException(403, "Sign in with the e-mail address this invitation was sent to.")
+    if db.scalar(select(m.TenantMembership).where(m.TenantMembership.user_id == user.id, m.TenantMembership.tenant_id == i.tenant_id)):
+        raise HTTPException(409, "You are already a member of this workspace.")
+    db.add(m.TenantMembership(tenant_id=i.tenant_id, user_id=user.id, role=i.role))
+    i.accepted_at = datetime.now(timezone.utc)
+    db.add(m.AuditEvent(tenant_id=i.tenant_id, user_id=user.id, action="invitation.accepted", detail={"role": i.role, "existing_account": True}))
+    db.commit()
+    return {"token": create_token(user.id, i.tenant_id), "role": i.role}

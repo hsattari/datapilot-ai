@@ -203,7 +203,7 @@ from .semantic import FACT_COLUMNS  # noqa: E402
 MAX_CUSTOM_RULES = 20
 NUMERIC = {"net_sales", "cost_of_goods_sold"}
 TEXT = {"product", "region", "customer", "order_id"}
-CHECKS = {"not_blank": None, "min": NUMERIC, "max": NUMERIC, "one_of": TEXT, "unique": FACT_COLUMNS,
+CHECKS = {"not_blank": None, "min": NUMERIC, "max": NUMERIC, "not_above": NUMERIC, "one_of": TEXT, "unique": FACT_COLUMNS,
           "not_in_future": {"order_date"}, "not_before": {"order_date"}}
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,39}$")
 _TOKEN = re.compile(r"^[A-Za-z0-9 _.\-]{1,50}$")
@@ -235,6 +235,9 @@ def validate_custom(rules: list) -> list[dict]:
                 raise RulesInvalid(f"Rule '{name}': a number is needed.") from None
             if val != val or abs(val) > 1e15:
                 raise RulesInvalid(f"Rule '{name}': that number is not usable.")
+        elif chk == "not_above":
+            if val not in NUMERIC or val == col:
+                raise RulesInvalid(f"Rule '{name}': choose the other amount column to compare with (net_sales or cost_of_goods_sold).")
         elif chk == "one_of":
             vals = val if isinstance(val, list) else []
             if not 1 <= len(vals) <= 50 or not all(isinstance(v, str) and _TOKEN.match(v) for v in vals):
@@ -260,6 +263,8 @@ def _violations_sql(r: dict, today: date) -> str:
         return f"SELECT count(*) FROM fact_sales WHERE {c} < {float(v)!r}"
     if chk == "max":
         return f"SELECT count(*) FROM fact_sales WHERE {c} > {float(v)!r}"
+    if chk == "not_above":   # {c} must not be larger than the other column (both validated against the fixed list)
+        return f"SELECT count(*) FROM fact_sales WHERE {c} > {v}"
     if chk == "one_of":
         return f"SELECT count(*) FROM fact_sales WHERE {c} IS NOT NULL AND CAST({c} AS VARCHAR) NOT IN ({', '.join(q(x) for x in v)})"
     if chk == "unique":
@@ -275,6 +280,8 @@ def describe(r: dict) -> str:
         return f"{c} is never blank"
     if chk in ("min", "max"):
         return f"{c} is at {'least' if chk == 'min' else 'most'} {float(v):g}"
+    if chk == "not_above":
+        return f"{c} is never above {v}"
     if chk == "one_of":
         return f"{c} is one of {', '.join(v)}"
     if chk == "unique":

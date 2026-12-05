@@ -199,7 +199,38 @@ def overview(db: Session, p: Principal, metrics: list[str]) -> list[dict]:
 FORECAST_MIN, FORECAST_WINDOW, FORECAST_MAX_AHEAD = 6, 12, 6
 
 
-def forecast(db: Session, p: Principal, metric: str, ahead: int = 3) -> dict:
+def _next_month(month: str, k: int = 1) -> str:
+    y, mth = _ym(month)
+    mth += k
+    y += (mth - 1) // 12
+    return f"{y:04d}-{(mth - 1) % 12 + 1:02d}"
+
+
+def _seasonal(series: dict, months: list[str], ahead: int) -> dict | None:
+    """Same month last year, scaled by how the last 12 months compare with the 12 before. The range comes from how far
+    that rule was off over the last 12 months. Needs 24+ complete months in a row."""
+    last12, prior12 = months[-12:], months[-24:-12]
+    a, b = sum(series.get(x, 0.0) for x in last12), sum(series.get(x, 0.0) for x in prior12)
+    if b <= 0:
+        return None
+    g = a / b
+    errs = [series.get(mo, 0.0) - series.get(months[-24 + i], 0.0) * g for i, mo in enumerate(last12)]
+    sd = statistics.pstdev(errs) if len(errs) > 1 else 0.0
+    pts = []
+    for k in range(1, ahead + 1):
+        mo = _next_month(months[-1], k)
+        base = series.get(_next_month(mo, -12), 0.0)       # the same calendar month a year earlier
+        exp = base * g
+        pts.append({"month": mo, "expected": round(exp, 2), "low": round(exp - 1.28 * sd, 2), "high": round(exp + 1.28 * sd, 2)})
+    return {"history": [{"month": mo, "value": round(series.get(mo, 0.0), 2)} for mo in months[-24:]],
+            "trend_per_month": round((a - b) / 12 / 12, 2), "forecast": pts,
+            "method": "seasonal: same month last year, scaled by the year-on-year change, 80% range",
+            "caveats": [f"Based on the same month a year earlier, scaled by the last 12 months being {(g - 1) * 100:+.1f}% against the 12 before.",
+                        "It assumes next year follows the pattern of this one. It does not know about promotions, price changes or stock.",
+                        "The range covers about 80% of how far this rule was off over the last 12 months."]}
+
+
+def forecast(db: Session, p: Principal, metric: str, ahead: int = 3, method: str = "auto") -> dict:
     """A deliberately simple, explainable projection: a straight line through the last (up to) 12 complete months,
     with a range that widens with how far the months scatter around that line. No seasonality, no external factors:
     the answer says so. Same governed query path as everything else (approval, scope, classification re-checked)."""
@@ -212,6 +243,19 @@ def forecast(db: Session, p: Principal, metric: str, ahead: int = 3) -> dict:
         raise NotEnoughData(f"A projection needs at least {FORECAST_MIN} complete months of data; there "
                             f"{'is' if len(months) == 1 else 'are'} {len(months)}"
                             + (f" ({excluded} is still in progress and is not used)." if excluded else "."))
+    if method not in ("auto", "linear", "seasonal"):
+        raise NotEnoughData("Method is auto, linear or seasonal.")
+    contiguous = len(months) >= 24 and all(_next_month(a) == b for a, b in zip(months, months[1:]))
+    if method == "seasonal" and not contiguous:
+        raise NotEnoughData(f"A seasonal projection needs 24 complete months in a row; this data has {len(months)}"
+                            + (", with gaps." if len(months) >= 24 else "."))
+    if method in ("auto", "seasonal") and contiguous:
+        sea = _seasonal(series, months, ahead)
+        if sea is not None:
+            return {**sea, "metric": res["metric"], "freshness": res["freshness"], "sql": res.get("sql"),
+                    "caveats": [*sea["caveats"], *res.get("caveats", [])[:3]]}
+        if method == "seasonal":
+            raise NotEnoughData("A seasonal projection needs positive sales in the year before the last one.")
     months = months[-FORECAST_WINDOW:]
     y = [series.get(mo, 0.0) for mo in months]
     n = len(y)

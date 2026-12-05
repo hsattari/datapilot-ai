@@ -21,7 +21,7 @@ def test_invite_accept_once_and_sign_in(client):
     assert r.status_code == 201 and r.json()["status"] == "pending" and r.json()["email_sent"] is False
     tok = token_of(r.json()["link"])
     pv = client.get("/api/v1/auth/invitation", params={"token": tok}).json()
-    assert pv == {"email": "new@inv.test", "role": "analyst", "organisation": "Inv"}
+    assert pv == {"email": "new@inv.test", "role": "analyst", "organisation": "Inv", "existing_account": False}
     a = client.post("/api/v1/auth/accept-invitation", json={"token": tok, "password": "a-long-password-1"})
     assert a.status_code == 200
     me = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {a.json()['token']}"}).json()
@@ -81,3 +81,31 @@ def test_with_mail_server_the_link_is_emailed_not_returned(client, monkeypatch):
     assert sent[0][0] == "m@mail.test" and "invite=" in sent[0][2]
     events = client.get("/api/v1/audit", headers=h).json() if client.get("/api/v1/audit", headers=h).status_code == 200 else []
     assert "invite=" not in str(events)
+
+
+# ---- inviting an existing account into another workspace -------------------------------------------------------------------
+
+def test_existing_account_joins_a_second_workspace_only_when_signed_in_as_that_address(client):
+    h1, _ = register(client, "One", "owner@one.inv")
+    h2, tid2 = register(client, "Two", "someone@two.inv")
+    r = client.post(URL, headers=h1, json={"email": "someone@two.inv", "role": "analyst"})
+    assert r.status_code == 201
+    tok = token_of(r.json()["link"])
+    assert client.get("/api/v1/auth/invitation", params={"token": tok}).json()["existing_account"] is True
+    # setting a new password for an existing account is still refused
+    assert client.post("/api/v1/auth/accept-invitation", json={"token": tok, "password": "another-long-pass"}).status_code == 409
+    # somebody else signed in cannot use the link
+    assert client.post("/api/v1/auth/accept-invitation/signed-in", headers=h1, json={"token": tok}).status_code == 403
+    ok = client.post("/api/v1/auth/accept-invitation/signed-in", headers=h2, json={"token": tok})
+    assert ok.status_code == 200 and ok.json()["role"] == "analyst"
+    ws = client.get("/api/v1/workspaces", headers={"Authorization": f"Bearer {ok.json()['token']}"}).json()
+    assert {w["name"]: w["role"] for w in ws} == {"Two": "admin", "One": "analyst"} and [w["name"] for w in ws if w["current"]] == ["One"]
+    # single use, and a member cannot be invited again
+    assert client.post("/api/v1/auth/accept-invitation/signed-in", headers=h2, json={"token": tok}).status_code == 410
+    assert client.post(URL, headers=h1, json={"email": "someone@two.inv", "role": "viewer"}).status_code == 409
+
+
+def test_signed_in_accept_needs_a_valid_token(client):
+    h, _ = register(client, "Tok", "t@tok.inv")
+    assert client.post("/api/v1/auth/accept-invitation/signed-in", headers=h, json={"token": "x" * 30}).status_code == 410
+    assert client.post("/api/v1/auth/accept-invitation/signed-in", json={"token": "x" * 30}).status_code in (401, 403)

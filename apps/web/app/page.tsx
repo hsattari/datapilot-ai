@@ -16,7 +16,7 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
   const [err, setErr] = useState("");
   const authed = useRef(onAuthed); authed.current = onAuthed;
   const [sso, setSso] = useState<{ issuer: string; client_id: string } | null>(null);
-  const [invite, setInvite] = useState<{ token: string; email: string; role: string; organisation: string } | null>(null);
+  const [invite, setInvite] = useState<{ token: string; email: string; role: string; organisation: string; existing_account: boolean } | null>(null);
   useEffect(() => {
     api("/auth/oidc/config").then(c => { if (c.enabled) setSso(c); }).catch(() => {});
     const q = new URLSearchParams(window.location.search).get("invite");
@@ -42,6 +42,17 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
       redirect_uri: window.location.origin + "/", state, nonce }).toString();
     window.location.assign(u.toString());
   };
+  const joinExisting = async () => {
+    if (!invite) return;
+    try {
+      const l = await api("/auth/login", { method: "POST", body: JSON.stringify({ email: invite.email, password: f.password, code: f.code || undefined }) });
+      setToken(l.token);
+      const r = await api("/auth/accept-invitation/signed-in", { method: "POST", body: JSON.stringify({ token: invite.token }) });
+      window.history.replaceState(null, "", window.location.pathname); setToken(r.token); authed.current();
+    } catch (e: any) {
+      if (e.message === "mfa_required") { setNeedCode(true); setErr("Enter the 6-digit code from your authenticator app."); } else setErr(e.message);
+    }
+  };
   const acceptInvite = async () => {
     if (!invite) return;
     try {
@@ -62,9 +73,14 @@ function Auth({ onAuthed }: { onAuthed: () => void }) {
   if (invite) return (
     <div style={{ ...card, maxWidth: 380, margin: "80px auto" }} data-testid="accept-invite">
       <h2>Join {invite.organisation}</h2>
-      <p>You are invited as <b>{invite.role}</b> ({invite.email}). Choose a password to finish.</p>
-      <input placeholder="Password (10+ chars)" type="password" autoComplete="new-password" value={f.password} onChange={e => setF({ ...f, password: e.target.value })} />
-      <p><button onClick={acceptInvite} disabled={f.password.length < 10}>Join</button></p>
+      {invite.existing_account ? <>
+        <p>You are invited as <b>{invite.role}</b>. {invite.email} already has an account: sign in to add this workspace to it.</p>
+        <input placeholder="Your password" type="password" autoComplete="current-password" value={f.password} onChange={e => setF({ ...f, password: e.target.value })} />
+        {needCode && <input placeholder="Authenticator or recovery code" autoComplete="one-time-code" value={f.code} onChange={e => setF({ ...f, code: e.target.value })} />}
+        <p><button onClick={joinExisting} disabled={!f.password}>Sign in and join</button></p></> : <>
+        <p>You are invited as <b>{invite.role}</b> ({invite.email}). Choose a password to finish.</p>
+        <input placeholder="Password (10+ chars)" type="password" autoComplete="new-password" value={f.password} onChange={e => setF({ ...f, password: e.target.value })} />
+        <p><button onClick={acceptInvite} disabled={f.password.length < 10}>Join</button></p></>}
       {err && <p role="alert" style={{ color: "#b00020" }}>{err}</p>}
     </div>);
   return (
@@ -292,15 +308,17 @@ function Forecast() {
   const [metrics, setMetrics] = useState<any[]>([]);
   const [metric, setMetric] = useState("");
   const [months, setMonths] = useState("3");
+  const [method, setMethod] = useState("auto");
   const [out, setOut] = useState<any>(null);
   const [err, setErr] = useState("");
   useEffect(() => { api("/metrics").then(r => { const ok = r.filter((x: any) => x.status === "approved"); setMetrics(ok); if (ok[0]) setMetric(ok[0].name); }).catch(() => {}); }, []);
-  const run = async () => { setErr(""); setOut(null); try { setOut(await api(`/forecast?metric=${encodeURIComponent(metric)}&months=${months}`)); } catch (e: any) { setErr(e.message); } };
+  const run = async () => { setErr(""); setOut(null); try { setOut(await api(`/forecast?metric=${encodeURIComponent(metric)}&months=${months}&method=${method}`)); } catch (e: any) { setErr(e.message); } };
   return (<div style={card} data-testid="forecast">
     <h3 style={{ marginTop: 0 }}>Where the next months are heading</h3>
-    <small>A simple straight-line projection of recent months, with a range. Not a promise.</small>
+    <small>A simple projection with a range: a straight line through recent months, or (with 24+ months) the same months last year adjusted for growth. Not a promise.</small>
     <p><select aria-label="Forecast metric" value={metric} onChange={e => setMetric(e.target.value)}>{metrics.map(x => <option key={x.name} value={x.name}>{x.label}</option>)}</select>{" "}
       <select aria-label="Months ahead" value={months} onChange={e => setMonths(e.target.value)}>{[1, 2, 3, 4, 5, 6].map(n => <option key={n} value={n}>{n} month{n > 1 ? "s" : ""}</option>)}</select>{" "}
+      <select aria-label="Method" value={method} onChange={e => setMethod(e.target.value)}><option value="auto">Best available</option><option value="linear">Straight line</option><option value="seasonal">Seasonal (24+ months)</option></select>{" "}
       <button onClick={run} disabled={!metric}>Project</button></p>
     {err && <p role="alert">{err}</p>}
     {out && <><table><thead><tr><th>Month</th><th>Expected</th><th>Likely range</th></tr></thead><tbody>
@@ -1051,7 +1069,7 @@ function CustomRules() {
   }, []);
   if (!d) return null;
   const upd = (i: number, k: string, v: any) => setRules(rules.map((r, j) => j === i ? { ...r, [k]: v } : r));
-  const needsValue = (c: string) => ["min", "max", "one_of", "not_before"].includes(c);
+  const needsValue = (c: string) => ["min", "max", "one_of", "not_before", "not_above"].includes(c);
   const payload = () => rules.map(r => ({ ...r, value: r.check === "one_of" && typeof r.value === "string" ? r.value.split(",").map((x: string) => x.trim()).filter(Boolean) : r.value }));
   const test = async () => { try { setRes((await api("/quality-rules/custom/test", { method: "POST", body: JSON.stringify({ rules: payload() }) })).results); setMsg(""); } catch (e: any) { setMsg(e.message); } };
   const save = async () => { try { setRules((await api("/quality-rules/custom", { method: "PUT", body: JSON.stringify({ rules: payload() }) })).rules); setMsg("Saved. Rules apply to models built from now on."); } catch (e: any) { setMsg(e.message); } };
@@ -1062,7 +1080,7 @@ function CustomRules() {
       <input aria-label="Rule name" placeholder="Name" value={r.name} disabled={!admin} onChange={e => upd(i, "name", e.target.value)} style={{ width: 150 }} />
       <select aria-label="Column" value={r.column} disabled={!admin} onChange={e => upd(i, "column", e.target.value)}>{d.columns.map((c: string) => <option key={c}>{c}</option>)}</select>
       <select aria-label="Check" value={r.check} disabled={!admin} onChange={e => upd(i, "check", e.target.value)}>{d.checks.map((c: string) => <option key={c}>{c}</option>)}</select>
-      {needsValue(r.check) && <input aria-label="Value" placeholder={r.check === "one_of" ? "a, b, c" : r.check === "not_before" ? "2020-01-01" : "number"} disabled={!admin}
+      {needsValue(r.check) && <input aria-label="Value" placeholder={r.check === "one_of" ? "a, b, c" : r.check === "not_before" ? "2020-01-01" : r.check === "not_above" ? "net_sales" : "number"} disabled={!admin}
         value={Array.isArray(r.value) ? r.value.join(", ") : r.value ?? ""} onChange={e => upd(i, "value", e.target.value)} style={{ width: 160 }} />}
       <select aria-label="If broken" value={r.severity} disabled={!admin} onChange={e => upd(i, "severity", e.target.value)}><option>warn</option><option>fail</option></select>
       {admin && <button onClick={() => setRules(rules.filter((_, j) => j !== i))} style={{ background: "#6b7280" }}>Remove</button>}</p>))}

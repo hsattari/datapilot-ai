@@ -73,3 +73,16 @@ def test_other_organisations_rules_are_separate(client):
     h2, _ = register(client, "Two", "2@cr.test")
     client.put(U, headers=h, json={"rules": [{"name": "r", "column": "product", "check": "not_blank"}]})
     assert client.get(U, headers=h2).json()["rules"] == []
+
+
+def test_cross_column_rule_cost_never_above_sales(client):
+    h, _ = register(client, "Cross", "c@cr2.test")
+    from .conftest import ingest_and_model
+    from .test_insights import csv
+    ds, mapping = ingest_and_model(client, h, "x.csv", data=csv([("A", "2026-01-10", 100, 60, "W"), ("B", "2026-01-11", 50, 80, "W")]))
+    assert client.post(f"/api/v1/datasets/{ds}/approve", json={"mapping": mapping}, headers=h).status_code == 200
+    rule = {"name": "Cost under sales", "column": "cost_of_goods_sold", "check": "not_above", "value": "net_sales", "severity": "warn"}
+    r = client.post(f"{U}/test", headers=h, json={"rules": [rule]}).json()["results"][0]
+    assert r["status"] == "warn" and r["observed"]["count"] == 1 and "never above net_sales" in r["message"]
+    for bad in ({**rule, "value": "cost_of_goods_sold"}, {**rule, "value": "product"}, {**rule, "value": "net_sales; drop"}):
+        assert client.put(U, headers=h, json={"rules": [bad]}).status_code == 422

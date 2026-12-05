@@ -57,3 +57,26 @@ def test_forecast_of_a_perfect_line_is_exact(client):
     h = tenant(client, rows, org="Line", email="l@line.test")
     f = client.get("/api/v1/forecast", headers=h, params={"metric": "net_revenue", "months": 2}).json()
     assert f["trend_per_month"] == 100.0 and f["forecast"][0]["expected"] == 800.0 and f["forecast"][0]["low"] == 800.0
+
+
+def test_seasonal_forecast_repeats_the_yearly_pattern_and_scales_it(client):
+    # 24 months: every month of 2025 is 100 except December (400); 2026 is exactly 10% higher
+    rows = []
+    for yr, f in ((2025, 1.0), (2026, 1.1)):
+        for mo in range(1, 13):
+            rows.append((f"O{yr}{mo}", f"{yr}-{mo:02d}-10", (400 if mo == 12 else 100) * f, 10, "Widget"))
+    rows.append(("LAST", "2027-01-10", 1, 0, "Widget"))      # makes December 2026 a complete month
+    h = tenant(client, rows, org="Sea", email="s@sea.test")
+    f = client.get("/api/v1/forecast", headers=h, params={"metric": "net_revenue", "months": 2}).json()
+    assert f["method"].startswith("seasonal") and [p["month"] for p in f["forecast"]] == ["2027-01", "2027-02"]
+    assert [round(p["expected"], 2) for p in f["forecast"]] == [121.0, 121.0]     # Jan/Feb 2026 were 110, scaled by +10%
+    assert any("pattern" in c for c in f["caveats"])
+    lin = client.get("/api/v1/forecast", headers=h, params={"metric": "net_revenue", "months": 2, "method": "linear"}).json()
+    assert lin["method"].startswith("linear")
+
+
+def test_seasonal_needs_24_months_and_method_is_validated(client):
+    h = tenant(client, steady(), org="Few", email="f@few.test")
+    assert client.get("/api/v1/forecast", headers=h, params={"metric": "net_revenue", "method": "seasonal"}).status_code == 422
+    assert client.get("/api/v1/forecast", headers=h, params={"metric": "net_revenue", "method": "magic"}).status_code == 422
+    assert client.get("/api/v1/forecast", headers=h, params={"metric": "net_revenue"}).json()["method"].startswith("linear")   # auto falls back
