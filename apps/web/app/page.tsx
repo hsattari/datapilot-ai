@@ -1208,8 +1208,18 @@ function Settings() {
   </div>{role === "admin" && <><QualityRules /><CustomRules /></>}{role === "admin" && <Classification />}{role === "admin" && <ProductAnalytics />}{role === "admin" && <YourData />}</>);
 }
 
+function WorkspaceOverview({ onPick }: { onPick: (id: string) => void }) {
+  const [rows, setRows] = useState<any[] | null>(null);
+  useEffect(() => { api("/workspaces/overview").then(setRows).catch(() => setRows([])); }, []);
+  if (!rows) return <p>Loading…</p>;
+  return (<table data-testid="workspace-overview"><thead><tr><th>Workspace</th><th>Your role</th><th>Latest weekly summary</th><th>Alerts triggered</th><th>Sources</th><th></th></tr></thead><tbody>
+    {rows.map(r => <tr key={r.id}><td>{r.name}{r.current ? " (open)" : ""}</td><td>{r.role}</td><td>{r.summary ? `${r.summary.headline} (${r.summary.period_start} to ${r.summary.period_end})` : "None yet"}</td>
+      <td>{r.alerts_triggered}</td><td>{r.data_sources}</td><td>{!r.current && <button onClick={() => onPick(r.id)}>Open</button>}</td></tr>)}</tbody></table>);
+}
+
 function WorkspaceSwitcher({ onSwitched }: { onSwitched: () => void }) {
   const [ws, setWs] = useState<any[]>([]);
+  const [showAll, setShowAll] = useState(false);
   const [name, setName] = useState("");
   const [adding, setAdding] = useState(false);
   const [err, setErr] = useState("");
@@ -1224,7 +1234,9 @@ function WorkspaceSwitcher({ onSwitched }: { onSwitched: () => void }) {
       ? <><input aria-label="New workspace name" placeholder="Workspace name" value={name} onChange={e => setName(e.target.value)} style={{ display: "inline", width: 160 }} />{" "}
           <button disabled={!name.trim()} onClick={() => go(api("/workspaces", { method: "POST", body: JSON.stringify({ name }) }))}>Create</button>{" "}
           <button onClick={() => setAdding(false)} style={{ background: "#6b7280" }}>Cancel</button></>
-      : <button onClick={() => setAdding(true)} style={{ background: "#6b7280" }}>New workspace</button>}
+      : <><button onClick={() => setAdding(true)} style={{ background: "#6b7280" }}>New workspace</button>{" "}
+          {ws.length > 1 && <button onClick={() => setShowAll(!showAll)} style={{ background: "#6b7280" }}>{showAll ? "Hide overview" : "All workspaces"}</button>}</>}
+    {showAll && <div style={{ ...card, clear: "both", background: "#fff", position: "relative", zIndex: 5 }}><WorkspaceOverview onPick={id => { setShowAll(false); go(api("/workspaces/switch", { method: "POST", body: JSON.stringify({ tenant_id: id }) })); }} /></div>}
     {err && <span role="alert" style={{ color: "#b00020", marginLeft: 8 }}>{err}</span>}
   </div>);
 }

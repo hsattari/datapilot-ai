@@ -71,3 +71,18 @@ def test_deleting_a_workspace_keeps_the_person_in_the_others(client):
     assert r.status_code in (200, 204), r.text
     ws = client.get(W, headers=h).json()
     assert [w["name"] for w in ws] == ["A"]
+
+
+def test_overview_lists_only_my_workspaces_with_what_members_can_see(client):
+    from app.services import summaries
+    h, tid = auto_tenant(client, "o@ov.test", "OvMain")
+    upload(client, h, steady())
+    other, _ = register(client, "Stranger", "x@ov.test")
+    tok = client.post(W, headers=h, json={"name": "OvSecond"}).json()["token"]
+    client.post("/api/v1/summaries/generate", headers=h)
+    ov = client.get(f"{W}/overview", headers=hdr(tok)).json()
+    assert [(o["name"], o["role"]) for o in ov] == [("OvMain", "admin"), ("OvSecond", "admin")]
+    main = ov[0]
+    assert main["summary"]["headline"] and main["data_sources"] >= 1 and ov[1]["summary"] is None and ov[1]["data_sources"] == 0
+    assert [o["current"] for o in ov] == [False, True]
+    assert "Stranger" not in str(ov) and client.get(f"{W}/overview", headers=other).json()[0]["name"] == "Stranger"

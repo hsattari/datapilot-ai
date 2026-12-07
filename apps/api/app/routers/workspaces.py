@@ -25,6 +25,23 @@ def list_workspaces(p: Principal = Depends(get_principal), db: Session = Depends
     return [{"id": t.id, "name": t.name, "role": role, "current": t.id == p.tenant_id} for t, role in rows]
 
 
+@router.get("/workspaces/overview")
+def overview(p: Principal = Depends(get_principal), db: Session = Depends(get_db)):
+    """One line per workspace the person belongs to: only what any member of that workspace can already see (latest weekly
+    summary headline, alerts currently triggered, data sources). Nothing is combined across workspaces and no figures are
+    queried here, so it cannot reveal more than switching to each workspace would."""
+    rows = db.execute(select(m.Tenant, m.TenantMembership.role).join(m.TenantMembership, m.TenantMembership.tenant_id == m.Tenant.id)
+                      .where(m.TenantMembership.user_id == p.user_id).order_by(m.Tenant.created_at)).all()
+    out = []
+    for t, role in rows:
+        s = db.scalar(select(m.Summary).where(m.Summary.tenant_id == t.id).order_by(m.Summary.period_start.desc(), m.Summary.created_at.desc()).limit(1))
+        out.append({"id": t.id, "name": t.name, "role": role, "current": t.id == p.tenant_id,
+                    "summary": ({"headline": s.content.get("headline"), "period_start": s.period_start, "period_end": s.period_end} if s else None),
+                    "alerts_triggered": db.scalar(select(func.count()).select_from(m.Alert).where(m.Alert.tenant_id == t.id, m.Alert.last_state == "triggered")) or 0,
+                    "data_sources": db.scalar(select(func.count()).select_from(m.DataSource).where(m.DataSource.tenant_id == t.id)) or 0})
+    return out
+
+
 class WorkspaceIn(BaseModel):
     name: str = Field(min_length=1, max_length=200)
 
