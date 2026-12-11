@@ -329,6 +329,25 @@ class Summary(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
+class Kpi(Base):
+    """A customer-defined key performance indicator: an approved metric (or a ratio of two) with a target per month."""
+    __tablename__ = "kpis"
+    __table_args__ = (UniqueConstraint("tenant_id", "name"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_id)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    name: Mapped[str] = mapped_column(String(80))
+    description: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    metric: Mapped[str] = mapped_column(String(80))                       # approved metric (the numerator for a ratio)
+    denominator_metric: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    unit: Mapped[str] = mapped_column(String(10), default="number")       # number | percent | currency
+    target: Mapped[float] = mapped_column(Float)                          # per complete month; for percent: 35 means 35%
+    direction: Mapped[str] = mapped_column(String(10), default="higher")  # higher is better | lower is better
+    warn_ratio: Mapped[float] = mapped_column(Float, default=0.9)         # at least this share of target = at risk, not off track
+    owner: Mapped[str | None] = mapped_column(String(120), nullable=True) # a name or role, free text
+    created_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
 class RecommendationAction(Base):
     """What the team did about a recommendation (matched by its stable id, e.g. 'net_revenue:fall')."""
     __tablename__ = "recommendation_actions"

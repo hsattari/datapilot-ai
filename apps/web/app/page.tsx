@@ -728,6 +728,7 @@ function Explanation({ a }: { a: any }) {
 
 function AnswerView({ a }: { a: any }) {
   if (a.outcome === "explanation") return <Explanation a={a} />;
+  if (a.outcome === "scorecard") return <ScorecardTable a={a} />;
   if (a.outcome !== "answered") return <p>{a.message}</p>;
   return <>
     <table><thead><tr>{a.columns.map((c: string) => <th key={c}>{c}</th>)}</tr></thead>
@@ -841,6 +842,89 @@ function ResultTable({ a }: { a: any }) {
   </>;
 }
 
+const STATUS_LABEL: Record<string, string> = { on_track: "On track", at_risk: "At risk", off_track: "Off track", no_data: "No data yet", unavailable: "Not available" };
+const STATUS_COLOUR: Record<string, string> = { on_track: "#166534", at_risk: "#92400e", off_track: "#b00020", no_data: "#6b7280", unavailable: "#6b7280" };
+const fmtKpi = (v: number | undefined, unit: string) => v === undefined || v === null ? "-" : `${v.toLocaleString(undefined, { maximumFractionDigits: 2 })}${unit === "percent" ? "%" : ""}`;
+
+function ScorecardTable({ a, onDelete }: { a: any; onDelete?: (id: string) => void }) {
+  if (!a.kpis.length) return <p>No KPIs yet.</p>;
+  return (<table data-testid="scorecard"><thead><tr><th>KPI</th><th>Latest month</th><th>Target</th><th>Status</th><th>Change</th><th>Last 6 months</th>{onDelete && <th></th>}</tr></thead><tbody>
+    {a.kpis.map((k: any) => <tr key={k.id}>
+      <td><b>{k.name}</b>{k.owner && <><br /><small>Owner: {k.owner}</small></>}{k.description && <><br /><small>{k.description}</small></>}</td>
+      <td>{k.status === "no_data" || k.status === "unavailable" ? <small>{k.message}</small> : <>{fmtKpi(k.value, k.unit)}<br /><small>{k.month}</small></>}</td>
+      <td>{fmtKpi(k.target, k.unit)}<br /><small>{k.direction === "higher" ? "higher is better" : "lower is better"}</small></td>
+      <td style={{ color: STATUS_COLOUR[k.status], fontWeight: 600 }}>{STATUS_LABEL[k.status]}{k.attainment != null && <><br /><small>{Math.round(k.attainment * 100)}% of target</small></>}</td>
+      <td>{k.change_pct == null ? "-" : `${k.change_pct > 0 ? "+" : ""}${k.change_pct}%`}</td>
+      <td><small>{(k.trend || []).map((t: any) => fmtKpi(t.value, k.unit)).join(" · ")}</small></td>
+      {onDelete && <td><button onClick={() => onDelete(k.id)} style={{ background: "#6b7280" }}>Delete</button></td>}</tr>)}</tbody></table>);
+}
+
+function Kpis() {
+  const [sc, setSc] = useState<any>(null);
+  const [metrics, setMetrics] = useState<any[]>([]);
+  const [canEdit, setCanEdit] = useState(false);
+  const [open, setOpen] = useState(false);
+  const [msg, setMsg] = useState("");
+  const blank = { name: "", metric: "", denominator_metric: "", unit: "number", target: "", direction: "higher", owner: "", description: "" };
+  const [f, setF] = useState<any>(blank);
+  const load = useCallback(() => api("/kpis").then(setSc).catch(e => setMsg(e.message)), []);
+  useEffect(() => {
+    load();
+    api("/metrics").then(r => { const ok = r.filter((x: any) => x.status === "approved"); setMetrics(ok); setF((v: any) => ({ ...v, metric: v.metric || ok[0]?.name || "" })); }).catch(() => {});
+    api("/auth/me").then(r => setCanEdit(r.role === "admin" || r.role === "analyst")).catch(() => {});
+  }, [load]);
+  const save = async () => {
+    try {
+      await api("/kpis", { method: "POST", body: JSON.stringify({ ...f, target: Number(f.target), denominator_metric: f.denominator_metric || null }) });
+      setF({ ...blank, metric: metrics[0]?.name || "" }); setOpen(false); setMsg(""); await load();
+    } catch (e: any) { setMsg(e.message); }
+  };
+  const del = async (id: string) => { try { await api(`/kpis/${id}`, { method: "DELETE" }); await load(); } catch (e: any) { setMsg(e.message); } };
+  const saveReport = async () => { try { await api("/reports/scorecard", { method: "POST" }); setMsg("Saved as a report: find it below, where you can e-mail it weekly or monthly."); } catch (e: any) { setMsg(e.message); } };
+  if (!sc) return null;
+  return (<div style={card} data-testid="kpis">
+    <h3 style={{ marginTop: 0 }}>KPIs</h3>
+    <small>A KPI is an approved metric (or one divided by another, like gross margin) with a monthly target. It is judged on complete months and uses the same governed numbers as everything else.</small>
+    {sc.kpis.length > 0 && <p><small>{sc.counts.on_track} on track · {sc.counts.at_risk} at risk · {sc.counts.off_track} off track</small></p>}
+    <ScorecardTable a={sc} onDelete={canEdit ? del : undefined} />
+    {canEdit && !open && <p><button onClick={() => setOpen(true)}>Define a KPI</button>{" "}{sc.kpis.length > 0 && <button onClick={saveReport} style={{ background: "#6b7280" }}>Save scorecard as a report</button>}</p>}
+    {open && <div style={{ display: "grid", gap: 6, maxWidth: 520 }}>
+      <input aria-label="KPI name" placeholder="Name, e.g. Gross margin" value={f.name} onChange={e => setF({ ...f, name: e.target.value })} />
+      <select aria-label="KPI metric" value={f.metric} onChange={e => setF({ ...f, metric: e.target.value })}>{metrics.map(x => <option key={x.name} value={x.name}>{x.label}</option>)}</select>
+      <select aria-label="Divide by" value={f.denominator_metric} onChange={e => setF({ ...f, denominator_metric: e.target.value, unit: e.target.value && f.unit === "number" ? "percent" : f.unit })}>
+        <option value="">Use the metric as it is</option>{metrics.filter(x => x.name !== f.metric).map(x => <option key={x.name} value={x.name}>…divided by {x.label}</option>)}</select>
+      <select aria-label="Unit" value={f.unit} onChange={e => setF({ ...f, unit: e.target.value })}><option value="number">Number</option><option value="currency">Money</option><option value="percent">Percent (needs “divided by”)</option></select>
+      <input aria-label="Monthly target" placeholder={f.unit === "percent" ? "Monthly target, e.g. 35 for 35%" : "Monthly target"} inputMode="decimal" value={f.target} onChange={e => setF({ ...f, target: e.target.value })} />
+      <select aria-label="Direction" value={f.direction} onChange={e => setF({ ...f, direction: e.target.value })}><option value="higher">Higher is better</option><option value="lower">Lower is better</option></select>
+      <input aria-label="Owner" placeholder="Owner (optional), e.g. Sales manager" value={f.owner} onChange={e => setF({ ...f, owner: e.target.value })} />
+      <input aria-label="Description" placeholder="What it means (optional)" maxLength={300} value={f.description} onChange={e => setF({ ...f, description: e.target.value })} />
+      <span><button onClick={save} disabled={!f.name.trim() || !f.target}>Save KPI</button>{" "}<button onClick={() => setOpen(false)} style={{ background: "#6b7280" }}>Cancel</button></span></div>}
+    {msg && <p role="alert">{msg}</p>}
+  </div>);
+}
+
+function ReportLibrary({ onSaved }: { onSaved: () => void }) {
+  const [lib, setLib] = useState<any[]>([]);
+  const [msg, setMsg] = useState("");
+  const [canEdit, setCanEdit] = useState(false);
+  useEffect(() => { api("/reports/library").then(setLib).catch(() => {}); api("/auth/me").then(r => setCanEdit(r.role === "admin" || r.role === "analyst")).catch(() => {}); }, []);
+  const add = async (x: any) => {
+    try {
+      if (x.key === "scorecard") await api("/reports/scorecard", { method: "POST" });
+      else await api("/reports", { method: "POST", body: JSON.stringify({ title: x.title, question: x.question }) });
+      setMsg(`Saved “${x.title}”.`); onSaved();
+    } catch (e: any) { setMsg(`${x.title}: ${e.message}`); }
+  };
+  if (!lib.length) return null;
+  const cats = Array.from(new Set(lib.map(x => x.category)));
+  return (<details style={card} data-testid="report-library"><summary><b>Report library</b> <small>ready-made reports you can add with one click</small></summary>
+    {cats.map(c => <div key={c}><h4 style={{ marginBottom: 4 }}>{c}</h4>
+      {lib.filter(x => x.category === c).map(x => <p key={x.key} style={{ margin: "4px 0" }}><b>{x.title}</b> <small>{x.description}{!x.available && " (waiting for its metric to be approved)"}</small>{" "}
+        {canEdit && x.available && <button onClick={() => add(x)}>Add</button>}</p>)}</div>)}
+    {msg && <p role="status">{msg}</p>}
+  </details>);
+}
+
 function Reports() {
   const [rows, setRows] = useState<any[]>([]);
   const [result, setResult] = useState<any>(null);
@@ -852,9 +936,11 @@ function Reports() {
   const sendNow = async (id: string) => { try { await api(`/reports/${id}/send`, { method: "POST" }); setMsg("Sent to your e-mail address."); } catch (e: any) { setMsg(e.message); } };
   const del = async (id: string) => { try { await api(`/reports/${id}`, { method: "DELETE" }); setResult(null); await refresh(); } catch (e: any) { setMsg(e.message); } };
   return (<>
+    <Kpis />
     <Recommendations />
     <Forecast />
     <Summaries />
+    <ReportLibrary onSaved={() => refresh().catch(() => {})} />
     <div style={card}>
       <p style={{ marginTop: 0 }}>Reports are saved questions. Each run uses the current approved metric definitions and data.</p>
       {msg && <p role="alert">{msg}</p>}

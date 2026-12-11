@@ -21,6 +21,9 @@ MAX_ROWS = 25
 
 def run_saved(db: Session, p: Principal, r: m.Report) -> dict:
     """Shared by the API and the e-mail: re-checks approval, dimensions and permissions on every run."""
+    if r.plan.get("intent") == "scorecard":
+        from . import kpis
+        return {"outcome": "scorecard", "title": r.title, **kpis.scorecard(db, p)}
     if r.plan.get("intent") == "explain_change":
         try:
             out = insights.explain_change(db, p, r.plan["metric"], int(r.plan.get("months", 1)))
@@ -41,7 +44,19 @@ def run_saved(db: Session, p: Principal, r: m.Report) -> dict:
 
 
 def _text(res: dict, org: str) -> str | None:
-    if res["outcome"] == "explanation":
+    if res["outcome"] == "scorecard":
+        def fmt(k: dict) -> str:
+            v = k.get("value")
+            u = "%" if k["unit"] == "percent" else ""
+            return "no figure" if v is None else f"{v:,.2f}{u}"
+        words = {"on_track": "on track", "at_risk": "at risk", "off_track": "OFF TRACK", "no_data": "no data yet", "unavailable": "not available"}
+        lines = [f"KPI scorecard: {res['counts']['on_track']} on track, {res['counts']['at_risk']} at risk, {res['counts']['off_track']} off track", ""]
+        for k in res["kpis"]:
+            tgt = f"{k['target']:,.2f}{'%' if k['unit'] == 'percent' else ''}"
+            lines.append(f"- {k['name']} ({k.get('month', '')}): {fmt(k)} against {tgt} ({'higher' if k['direction'] == 'higher' else 'lower'} is better): {words[k['status']]}")
+        if not res["kpis"]:
+            return None
+    elif res["outcome"] == "explanation":
         lines = [res["headline"], ""] + [f"- {c}" for c in res.get("caveats", [])[:4]]
     elif res["outcome"] == "answered":
         cols, rows = res["columns"], res["rows"]
