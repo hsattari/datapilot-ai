@@ -5,8 +5,11 @@ writers of the organisation only, and audit logs record the host and path, never
 token). Optional credentials (bearer token, basic, or one custom header) are sealed at rest (services/secretbox), write-only
 through the API, and sent only to the original host over https, never to a redirect target.
 """
+import csv
 import hashlib
+import io
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -160,11 +163,127 @@ def fetch_paged(source: m.DataSource, cfg, transport, headers) -> netguard.Fetch
     return netguard.Fetched(body, source.url, "application/x-ndjson")
 
 
+# ------------------------------------------------------------------------------------------------ PostgreSQL source
+# The customer's own database, read with a read-only user they create. Safeguards: the host must be public (checked now and
+# again at every connection, and the connection goes to the checked address so a changed DNS answer cannot redirect it),
+# TLS is required, the session is read-only with a statement timeout, only one SELECT is accepted, and the result is capped
+# by the same size limit as an upload. The password is sealed at rest and never returned.
+DB_TIMEOUT_MS = 30_000
+_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]{0,62}$")
+_DENY = ("Into", "Command", "Insert", "Update", "Delete", "Create", "Drop", "Alter", "Copy", "Lock", "Merge", "TruncateTable", "Set", "Use", "Transaction")
+
+
+def validate_query(raw: str) -> str:
+    """A table name (schema.table) or exactly one read-only SELECT. Returns the SQL to run."""
+    import sqlglot
+    from sqlglot import exp
+    raw = (raw or "").strip().rstrip(";").strip()
+    if not raw or len(raw) > 5000:
+        raise ValueError("Give a table name or a SELECT query (up to 5000 characters).")
+    parts = raw.split(".")
+    if len(parts) <= 2 and all(_IDENT.match(x) for x in parts):
+        return "SELECT * FROM " + ".".join('"' + x + '"' for x in parts)
+    try:
+        trees = sqlglot.parse(raw, dialect="postgres")
+    except sqlglot.errors.ParseError as e:
+        raise ValueError(f"That query could not be read: {str(e)[:120]}") from None
+    if len(trees) != 1 or trees[0] is None or not isinstance(trees[0], (exp.Select, exp.Union)):
+        raise ValueError("Only a single SELECT query is allowed.")
+    for node in trees[0].walk():
+        n = node[0] if isinstance(node, tuple) else node
+        if type(n).__name__ in _DENY:
+            raise ValueError(f"A read-only SELECT is needed ({type(n).__name__.upper()} is not allowed).")
+    return raw
+
+
+def validate_database(raw: dict, existing: dict | None = None) -> dict:
+    host = str(raw.get("host", "")).strip().lower()
+    if not re.fullmatch(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?", host):
+        raise ValueError("Enter the server address (a host name or public IP address).")
+    try:
+        port = int(raw.get("port", 5432))
+    except (TypeError, ValueError):
+        raise ValueError("The port must be a number.") from None
+    if not 1024 <= port <= 65535 and port != 5432:
+        raise ValueError("The port must be between 1024 and 65535.")
+    db = str(raw.get("database", "")).strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.$-]{1,63}", db):
+        raise ValueError("Enter the database name.")
+    netguard.check_host(host, port)          # raises UrlRejected for private, loopback and metadata addresses
+    return {"engine": "postgresql", "host": host, "port": port, "database": db, "query": validate_query(raw.get("query", ""))}
+
+
+def seal_db_login(username: str, password: str) -> tuple[str, str]:
+    if not username or not password or len(username) > 100 or len(password) > 500 or any(c in username + password for c in "\r\n\x00"):
+        raise ValueError("Enter the database user name and password.")
+    return secretbox.seal("connector", {"db": {"username": username, "password": password}}), f"Database user {username}"
+
+
+def _run_query(params: dict, sql: str):
+    """Default driver (psycopg2). Yields the column names, then lists of rows. Replaced in tests."""
+    import psycopg2
+    conn = psycopg2.connect(host=params["host"], hostaddr=params.get("hostaddr"), port=params["port"], dbname=params["database"],
+                            user=params["username"], password=params["password"], sslmode=params.get("sslmode", "require"),
+                            connect_timeout=10, application_name="DataPilotAI-sync",
+                            options=f"-c statement_timeout={DB_TIMEOUT_MS} -c default_transaction_read_only=on")
+    try:
+        conn.set_session(readonly=True, autocommit=False)
+        cur = conn.cursor(name="dp_sync")                      # server-side cursor: rows stream, nothing is loaded at once
+        cur.itersize = 2000
+        cur.execute(sql)
+        first = cur.fetchmany(2000)
+        yield [d[0] for d in cur.description]
+        batch = first
+        while batch:
+            yield batch
+            batch = cur.fetchmany(2000)
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def fetch_database(source: m.DataSource, cfg) -> netguard.Fetched:
+    sealed = secretbox.unseal("connector", source.credential_enc) if source.credential_enc else None
+    login = (sealed or {}).get("db")
+    if not login:
+        raise SyncFailed("The saved database login can no longer be read. Enter the user name and password again.")
+    c = source.db_config
+    try:
+        ip = netguard.check_host(c["host"], c["port"])     # checked again now: DNS may have changed since it was saved
+    except netguard.UrlRejected as e:
+        raise SyncFailed(str(e)) from None
+    sql = validate_query(c["query"])
+    out, limit, size = io.StringIO(), cfg.max_upload_mb * 1024 * 1024, 0
+    w = csv.writer(out, lineterminator="\n")
+    try:
+        gen = _run_query({**c, **login, "hostaddr": ip}, sql)
+        w.writerow(next(gen))
+        for batch in gen:
+            for row in batch:
+                w.writerow(["" if v is None else (v.isoformat() if hasattr(v, "isoformat") else v) for v in row])
+            size = out.tell()
+            if size > limit:
+                raise SyncFailed(f"The query returned more than {cfg.max_upload_mb} MB. Add a WHERE or LIMIT, or select only the columns you need.")
+    except SyncFailed:
+        raise
+    except Exception as e:  # noqa: BLE001 - driver errors carry host/user details; show a short, safe reason
+        text = str(e).lower()
+        reason = ("the server refused the user name or password" if "password authentication" in text or "authentication failed" in text
+                  else "the query took longer than 30 seconds" if "statement timeout" in text or "canceling statement" in text
+                  else "the server did not answer (check the address, port and that it allows connections from the internet)" if "timeout expired" in text or "could not connect" in text or "connection refused" in text
+                  else "the query was rejected by the database (check the table or column names)" if "does not exist" in text or "syntax error" in text
+                  else "see the server log for details")
+        raise SyncFailed(f"Could not read from the database: {reason}.") from None
+    return netguard.Fetched(out.getvalue().encode(), f"postgresql://{c['host']}:{c['port']}/{c['database']}", "text/csv")
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
 def _filename(source: m.DataSource, final_url: str, ctype: str) -> str:
+    if source.db_config:
+        return safe_filename(f"{source.name}.csv")
     if source.pagination:
         return safe_filename(f"{source.name}.jsonl")
     from pathlib import PurePosixPath
@@ -192,7 +311,9 @@ def sync(db: Session, source: m.DataSource, *, transport: httpx.BaseTransport | 
         quotas.enforce(db, source.tenant_id, "uploads")
         quotas.enforce(db, source.tenant_id, "rows")
         try:
-            if source.pagination:
+            if source.db_config:
+                got = fetch_database(source, cfg)
+            elif source.pagination:
                 got = fetch_paged(source, cfg, transport, _auth_headers(source))
             else:
                 got = netguard.fetch(source.url, max_bytes=cfg.max_upload_mb * 1024 * 1024,

@@ -467,6 +467,39 @@ function WebConnections({ onChange }: { onChange: () => void }) {
   </div>);
 }
 
+function DatabaseConnection({ onChange }: { onChange: () => void }) {
+  const blank = { name: "", host: "", port: "5432", database: "", username: "", password: "", query: "", hours: "24" };
+  const [f, setF] = useState(blank);
+  const [msg, setMsg] = useState("");
+  const [open, setOpen] = useState(false);
+  const connect = async () => {
+    let id = "";
+    try {
+      id = (await api("/data-sources", { method: "POST", body: JSON.stringify({ name: f.name }) })).id;
+      await api(`/data-sources/${id}/database`, { method: "PUT", body: JSON.stringify({ host: f.host, port: Number(f.port), database: f.database, username: f.username, password: f.password, query: f.query, sync_every_hours: f.hours ? Number(f.hours) : null }) });
+      setF(blank); setOpen(false); setMsg("Connected. Reading from the database now…");
+      const r = await api(`/data-sources/${id}/sync`, { method: "POST" });
+      setMsg(r.status === "unchanged" ? "Read: nothing has changed since last time." : "Read. It is being processed like an upload.");
+    } catch (e: any) { if (id && !msg.startsWith("Connected")) await api(`/data-sources/${id}`, { method: "DELETE" }).catch(() => {}); setMsg(e.message); }
+    onChange();
+  };
+  return (<div style={card} data-testid="database-connection">
+    <h3 style={{ marginTop: 0 }}>Read from a PostgreSQL database</h3>
+    <small>Create a read-only database user for DataPilot AI and allow connections to the server from the internet. The password is stored encrypted and never shown again; the session is read-only and each query is limited to 30 seconds and the upload size limit. Manage or disconnect it in the list above.</small>
+    {!open ? <p><button onClick={() => setOpen(true)}>Connect a database</button></p> : <div style={{ display: "grid", gap: 6, maxWidth: 520, marginTop: 8 }}>
+      <input aria-label="Database source name" placeholder="Name" value={f.name} onChange={e => setF({ ...f, name: e.target.value })} />
+      <span style={{ display: "flex", gap: 6 }}><input aria-label="Server address" placeholder="Server, e.g. db.example.com" value={f.host} onChange={e => setF({ ...f, host: e.target.value })} style={{ flex: 1 }} />
+        <input aria-label="Port" value={f.port} onChange={e => setF({ ...f, port: e.target.value })} style={{ width: 80 }} /></span>
+      <input aria-label="Database name" placeholder="Database" value={f.database} onChange={e => setF({ ...f, database: e.target.value })} />
+      <span style={{ display: "flex", gap: 6 }}><input aria-label="Database user" placeholder="Read-only user" autoComplete="off" value={f.username} onChange={e => setF({ ...f, username: e.target.value })} />
+        <input aria-label="Database password" type="password" placeholder="Password" autoComplete="new-password" value={f.password} onChange={e => setF({ ...f, password: e.target.value })} /></span>
+      <textarea aria-label="Table or query" rows={3} placeholder="A table (public.orders) or one SELECT query" value={f.query} onChange={e => setF({ ...f, query: e.target.value })} />
+      <select aria-label="Database refresh" value={f.hours} onChange={e => setF({ ...f, hours: e.target.value })}><option value="">Only when I press Fetch now</option><option value="6">Every 6 hours</option><option value="24">Every day</option><option value="168">Every week</option></select>
+      <span><button onClick={connect} disabled={!f.name.trim() || !f.host.trim() || !f.database.trim() || !f.username || !f.password || !f.query.trim()}>Connect and read</button>{" "}<button onClick={() => setOpen(false)} style={{ background: "#6b7280" }}>Cancel</button></span></div>}
+    {msg && <p role="status">{msg}</p>}
+  </div>);
+}
+
 function Sources() {
   const [msg, setMsg] = useState("");
   const [note, setNote] = useState("");   // result of the last approve, shown next to the button
@@ -544,6 +577,7 @@ function Sources() {
   return (<>
     <SourceHealth key={results.map(r => r.status).join("|") + reload} canDelete={isWriter} onDeleted={() => { refresh().catch(() => {}); }} />
     {isWriter && <WebConnections onChange={() => { setReload(x => x + 1); refresh().catch(() => {}); }} />}
+    {isWriter && <DatabaseConnection onChange={() => { setReload(x => x + 1); refresh().catch(() => {}); }} />}
     <div style={card}>
       <input type="file" multiple accept=".csv,.xlsx,.txt,.json,.jsonl,.xml" aria-label="Choose files to upload"
         onChange={e => { const fs = Array.from(e.target.files || []); e.target.value = ""; if (fs.length) uploadMany(fs); }} /> <span>{msg}</span>

@@ -53,6 +53,7 @@ def set_connection(source_id: str, body: ConnectionIn, p: Principal = Depends(re
     except (ValueError, TypeError) as e:
         raise HTTPException(422, str(e)) from None
     s.url, s.sync_every_hours, s.kind = body.url.strip(), body.sync_every_hours, "url"
+    s.db_config = None
     s.last_sync_error = None
     audit(db, p, "source.connected", source_id=s.id, address=connectors.redact(s.url), sync_every_hours=s.sync_every_hours,
           credential=s.credential_hint)   # the kind only, never the value
@@ -61,17 +62,49 @@ def set_connection(source_id: str, body: ConnectionIn, p: Principal = Depends(re
             "pagination": s.pagination}
 
 
+class DatabaseIn(BaseModel):
+    host: str = Field(max_length=253)
+    port: int = 5432
+    database: str = Field(max_length=63)
+    query: str = Field(max_length=5000, description="A table name (schema.table) or one SELECT query")
+    username: str | None = Field(default=None, max_length=100)
+    password: str | None = Field(default=None, max_length=500)         # write-only; omit both to keep the saved login
+    sync_every_hours: int | None = Field(default=None, ge=1, le=24 * 31)
+
+
+@router.put("/data-sources/{source_id}/database")
+def set_database(source_id: str, body: DatabaseIn, p: Principal = Depends(require_writer), db: Session = Depends(get_db)):
+    s = owned(db, m.DataSource, source_id, p.tenant_id)
+    try:
+        cfg = connectors.validate_database(body.model_dump())
+        if body.username or body.password:
+            sealed, hint = connectors.seal_db_login(body.username or "", body.password or "")
+        elif s.db_config and s.credential_enc:
+            sealed, hint = s.credential_enc, s.credential_hint
+        else:
+            raise ValueError("Enter the database user name and password.")
+    except netguard.UrlRejected as e:
+        raise HTTPException(422, str(e)) from None
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from None
+    s.db_config, s.credential_enc, s.credential_hint = cfg, sealed, hint
+    s.url, s.sync_every_hours, s.kind, s.pagination, s.last_sync_error = f"postgresql://{cfg['host']}:{cfg['port']}/{cfg['database']}", body.sync_every_hours, "database", None, None
+    audit(db, p, "source.database_connected", source_id=s.id, host=cfg["host"], database=cfg["database"], sync_every_hours=s.sync_every_hours)  # never the login or query text
+    db.commit()
+    return {"id": s.id, "database": {k: cfg[k] for k in ("engine", "host", "port", "database", "query")}, "login": hint, "sync_every_hours": s.sync_every_hours}
+
+
 @router.get("/data-sources/{source_id}/connection")
 def get_connection(source_id: str, p: Principal = Depends(require_writer), db: Session = Depends(get_db)):
     s = owned(db, m.DataSource, source_id, p.tenant_id)
-    return {"id": s.id, "url": s.url, "sync_every_hours": s.sync_every_hours, "credential": s.credential_hint, "pagination": s.pagination,
+    return {"id": s.id, "url": s.url, "sync_every_hours": s.sync_every_hours, "credential": s.credential_hint, "pagination": s.pagination, "database": s.db_config,
             "last_sync_at": s.last_sync_at.isoformat() if s.last_sync_at else None, "last_sync_error": s.last_sync_error}
 
 
 @router.delete("/data-sources/{source_id}/connection", status_code=204)
 def remove_connection(source_id: str, p: Principal = Depends(require_writer), db: Session = Depends(get_db)):
     s = owned(db, m.DataSource, source_id, p.tenant_id)
-    s.url = s.sync_every_hours = s.last_sync_at = s.last_sync_error = s.credential_enc = s.credential_hint = s.pagination = None   # credentials go with the connection
+    s.url = s.sync_every_hours = s.last_sync_at = s.last_sync_error = s.credential_enc = s.credential_hint = s.pagination = s.db_config = None   # credentials go with the connection
     s.kind = "file"
     audit(db, p, "source.disconnected", source_id=s.id)
     db.commit()

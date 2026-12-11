@@ -101,6 +101,7 @@ class DataSource(Base):
     # URL connector: a public https address fetched on demand or every `sync_every_hours`.
     url: Mapped[str | None] = mapped_column(String(2000), nullable=True)
     sync_every_hours: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    db_config: Mapped[dict | None] = mapped_column(JSON, nullable=True)         # {engine, host, port, database, query} (no secrets)
     pagination: Mapped[dict | None] = mapped_column(JSON, nullable=True)       # {type: next_url|page|cursor, records_field, ...}
     credential_enc: Mapped[str | None] = mapped_column(Text, nullable=True)       # sealed {type, ...}; never returned by the API
     credential_hint: Mapped[str | None] = mapped_column(String(80), nullable=True)  # e.g. 'Bearer token', 'Header X-Api-Key': safe to show
